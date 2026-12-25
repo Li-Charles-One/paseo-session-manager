@@ -1,0 +1,186 @@
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
+
+export type SqliteRow = Record<string, SQLOutputValue>;
+export type SqliteReadCallback<T> = (
+  db: DatabaseSync,
+) => T | PromiseLike<T>;
+
+const MAX_ATTEMPTS = 4;
+
+function errorCode(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+
+  const candidate = error as {
+    errcode?: unknown;
+    code?: unknown;
+  };
+  if (candidate.errcode !== undefined) {
+    const numeric = Number(candidate.errcode);
+    if (Number.isFinite(numeric)) {
+      return numeric;
+    }
+  }
+  if (candidate.code !== undefined) {
+    const numeric = Number(candidate.code);
+    if (Number.isFinite(numeric)) {
+      return numeric;
+    }
+  }
+  return undefined;
+}
+
+export function isBusyError(error: unknown): boolean {
+  const code = errorCode(error);
+  return code !== undefined && ((code & 0xff) === 5 || (code & 0xff) === 6);
+}
+
+function isWalRecoveryError(error: unknown, dbPath: string): boolean {
+  const code = errorCode(error);
+  if (code === 264 || code === 520 || code === 1288) {
+    return true;
+  }
+  if (code !== 8) {
+    return false;
+  }
+
+  return fs.existsSync(`${dbPath}-wal`) || fs.existsSync(`${dbPath}-shm`);
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
+}
+
+function openReadOnly(dbPath: string, immutable: boolean): DatabaseSync {
+  const target = immutable
+    ? `file:${encodeURIComponent(dbPath)}?mode=ro&immutable=1`
+    : dbPath;
+  return new DatabaseSync(target, { readOnly: true });
+}
+
+interface OpenedDatabase {
+  db: DatabaseSync;
+  immutable: boolean;
+}
+
+async function openWithRetry(
+  dbPath: string,
+  immutableFallback = false,
+): Promise<OpenedDatabase> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const db = openReadOnly(dbPath, immutableFallback);
+      try {
+        db.exec("PRAGMA busy_timeout=250");
+        db.exec("PRAGMA query_only=ON");
+      } catch {
+        // Some SQLite builds reject read-only pragmas. The connection is usable.
+      }
+      return { db, immutable: immutableFallback };
+    } catch (error) {
+      lastError = error;
+      if (!immutableFallback && isWalRecoveryError(error, dbPath)) {
+        immutableFallback = true;
+        attempt -= 1;
+        continue;
+      }
+      if (!isBusyError(error) || attempt === MAX_ATTEMPTS - 1) {
+        throw error;
+      }
+      await delay(20 * 2 ** attempt);
+    }
+  }
+
+  throw lastError;
+}
+
+export async function withSqliteReadOnly<T>(
+  dbPath: string,
+  callback: SqliteReadCallback<T>,
+): Promise<T> {
+  let lastError: unknown;
+  let immutableFallback = false;
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    let db: DatabaseSync | undefined;
+    let immutable = false;
+    try {
+      const opened = await openWithRetry(dbPath, immutableFallback);
+      db = opened.db;
+      immutable = opened.immutable;
+      immutableFallback = immutable;
+      return await callback(db);
+    } catch (error) {
+      lastError = error;
+      if (!immutable && isWalRecoveryError(error, dbPath)) {
+        immutableFallback = true;
+        attempt -= 1;
+        continue;
+      }
+      if (!isBusyError(error) || attempt === MAX_ATTEMPTS - 1) {
+        throw error;
+      }
+      await delay(20 * 2 ** attempt);
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Closing an already closed connection is harmless for a read-only scan.
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+export function readRows<T extends SqliteRow = SqliteRow>(
+  db: DatabaseSync,
+  sql: string,
+  params: SQLInputValue[] = [],
+): T[] {
+  return db.prepare(sql).all(...params) as T[];
+}
+
+export function hasTable(db: DatabaseSync, table: string): boolean {
+  return (
+    readRows(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", [
+      table,
+    ]).length > 0
+  );
+}
+
+export function readRowsIfTable<T extends SqliteRow = SqliteRow>(
+  db: DatabaseSync,
+  table: string,
+  sql: string,
+  params: SQLInputValue[] = [],
+): T[] {
+  return hasTable(db, table) ? readRows<T>(db, sql, params) : [];
+}
+
+export async function sqliteFileBytes(file: string): Promise<number> {
+  let total = 0;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      total += (await fs.promises.stat(`${file}${suffix}`)).size;
+    } catch {
+      // A database can legitimately have no WAL or shared-memory sidecar.
+    }
+  }
+  return total;
+}
+
+export function closeReadonlyDatabase(db: DatabaseSync): void {
+  try {
+    db.close();
+  } catch {
+    // Kept for callers that still own a manually opened test connection.
+  }
+}

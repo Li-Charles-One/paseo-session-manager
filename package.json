@@ -17,7 +17,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts",
+    "test": "node --import ./test/ts-loader.mjs --test test/*.test.ts",
     "audit:client": "node -e 'const fs=require(\"fs\"),path=require(\"path\");const rx=/document\\.|window\\.|localStorage|navigator\\.|<(div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|canvas|video|audio|ul|ol|li|h[1-6]|table|thead|tbody|tr|td|th|section|article|header|footer|main|nav|aside|pre|code|strong|em|br|hr)[ \\/>]|<\\/[a-z]+>|className=|onClick=/;function walk(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);if(e.isDirectory())walk(p);else if(/\\.tsx?$/.test(e.name)&&p!==path.join(\"client\",\"web.ts\")){const s=fs.readFileSync(p,\"utf8\");const m=s.match(rx);if(m){console.error(\"DOM/HTML forbidden in\",p,\"matched:\",m[0]);process.exit(1);}}}}walk(\"client\");console.log(\"client audit ok\");'"
   },
   "devDependencies": {
