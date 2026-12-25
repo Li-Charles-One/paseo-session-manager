@@ -1,0 +1,141 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { formatBytes } from "../shared/session-contracts";
+import {
+  canSelectProtectedItem,
+  cliSelectionKey,
+  filterSelectionKeys,
+  oneClickCleanupPreset,
+  resolveEffectiveCascade,
+  uniqueProtectionLabels,
+} from "../client/ui-logic";
+
+const root = path.resolve(process.cwd());
+const clientRoot = path.join(root, "client");
+
+function collectClientSources(directory: string): string[] {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const entryPath = path.join(directory, entry.name);
+    if (entry.isDirectory()) return collectClientSources(entryPath);
+    return /\.tsx?$/.test(entry.name) ? [entryPath] : [];
+  });
+}
+
+test("client surface stays native, isolated, and jargon-free", () => {
+  const forbidden = [
+    /document\.|window\.|localStorage|navigator\./,
+    /<(div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|canvas|video|audio|ul|ol|li|h[1-6]|table|thead|tbody|tr|td|th|section|article|header|footer|main|nav|aside|pre|code|strong|em|br|hr)[ />]|<\/[a-z]+>|className=|onClick=/,
+    /node:|server\/|@getpaseo\/server|@getpaseo\/plugin\/server|@getpaseo\/plugin\/client\/host/,
+    /timeline_scopes|rollout|thread_spawn|SQLite/i,
+  ];
+  const sourceFiles = [path.join(root, "index.client.tsx"), ...collectClientSources(clientRoot)];
+  for (const file of sourceFiles) {
+    const source = fs.readFileSync(file, "utf8");
+    for (const pattern of forbidden) {
+      assert.equal(pattern.test(source), false, `${file} matched ${pattern}`);
+    }
+  }
+});
+
+test("manifest and overview avoid install commands", () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(root, "paseo-plugin.json"), "utf8"),
+  ) as Record<string, unknown>;
+  assert.equal(manifest.id, "paseo-session-manager");
+  assert.equal(manifest.name, "会话清理与管理");
+  assert.equal(
+    (manifest.requirements as Record<string, string>).paseo,
+    ">=0.22.4",
+  );
+  const overview = fs.readFileSync(path.join(root, "OVERVIEW.md"), "utf8");
+  assert.equal(
+    /paseo plugin add|npm install|npm i|badge/i.test(overview),
+    false,
+  );
+});
+
+test("design mappings and byte formatting are stable", () => {
+  const design = fs.readFileSync(path.join(clientRoot, "design.tsx"), "utf8");
+  for (const [key, label] of [
+    ["empty_shell", "空会话壳"],
+    ["title_helper", "自动命名助手"],
+    ["ghost_record", "无文件残余"],
+    ["standalone_cli", "独立命令行"],
+  ]) {
+    assert.equal(design.includes(`${key}: \"${label}\"`), true);
+  }
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(1024 * 1024), "1.0 MB");
+  assert.equal(formatBytes(Number.NaN), "0 B");
+});
+
+test("client cleanup logic maps settings and protects selection state", () => {
+  assert.equal(oneClickCleanupPreset(true), "all_cleanable");
+  assert.equal(oneClickCleanupPreset(false), "archived_paseo");
+  assert.equal(canSelectProtectedItem(true), false);
+  assert.equal(canSelectProtectedItem(false), true);
+
+  const first = cliSelectionKey("codex", "same-id");
+  const second = cliSelectionKey("claude", "same-id");
+  assert.equal(first, "codex:same-id");
+  assert.equal(second, "claude:same-id");
+  assert.deepEqual(
+    filterSelectionKeys([first, second, "gone:id"], new Set([first, second])),
+    [first, second],
+  );
+  assert.deepEqual(
+    uniqueProtectionLabels(["当前调用会话", "当前调用会话", "CLI 仍在运行"]),
+    ["当前调用会话", "CLI 仍在运行"],
+  );
+  const paseoSource = fs.readFileSync(path.join(clientRoot, "paseo-tab.tsx"), "utf8");
+  assert.match(paseoSource, /cascadeDeleteCli:\s*defaultCascadeDeleteCli/);
+  assert.match(paseoSource, /presetRequest\("paseo_tree",\s*defaultCascadeDeleteCli\)/);
+});
+
+test("cleanup preview keeps cascade state request-bound and exposes CLI details", () => {
+  const firstRequest = {
+    preset: "cli_junk" as const,
+    cascadeDeleteCli: false,
+    includeNativeSubagents: true,
+  };
+  const secondRequest = {
+    preset: "custom" as const,
+    cascadeDeleteCli: true,
+    includeNativeSubagents: true,
+  };
+  assert.equal(
+    resolveEffectiveCascade(true, firstRequest, {
+      request: firstRequest,
+      value: true,
+    }),
+    true,
+  );
+  assert.equal(
+    resolveEffectiveCascade(true, secondRequest, {
+      request: firstRequest,
+      value: false,
+    }),
+    true,
+  );
+  assert.equal(resolveEffectiveCascade(false, firstRequest, null), false);
+
+  const cleanupSource = fs.readFileSync(
+    path.join(clientRoot, "cleanup-modal.tsx"),
+    "utf8",
+  );
+  assert.match(cleanupSource, /title="待删明细"/);
+  assert.match(cleanupSource, /targetItems\.slice\(0, 30\)/);
+  assert.match(cleanupSource, /!isCliOnly[\s\S]*title="联动删除底层文件"/);
+});
+
+test("index client registers and releases every contribution", () => {
+  const source = fs.readFileSync(path.join(root, "index.client.tsx"), "utf8");
+  assert.equal(source.includes("client.addScreen"), true);
+  assert.equal(source.includes("client.addSidebarHeaderItem"), true);
+  assert.equal(source.includes("client.addSettingsScreen"), true);
+  assert.equal(source.includes("client.addCommandCenterItem"), true);
+  assert.equal(source.includes("client.addSlashCommand"), true);
+  assert.equal(source.includes("for (const cleanup of cleanups) cleanup();"), true);
+});

@@ -1,19 +1,43 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { GreetingScreen } from "./client/greeting";
-
-function GreetingItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
-  return (
-    <SidebarRow
-      icon="MessageCircle"
-      active={currentScreen?.screenId === "greeting"}
-      onPress={() => openScreen({ screenId: "greeting" })}
-    />
-  );
-}
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { SessionManagerScreen } from "./client/session-screen";
+import { SessionSidebarEntry } from "./client/sidebar-entry";
+import { SessionManagerSettingsScreen } from "./client/settings-screen";
 
 export default function contribute(client: PluginClientContext) {
-  client.addScreen({ id: "greeting", title: "Greeting", Component: GreetingScreen });
-  client.addSidebarHeaderItem({ id: "greeting", title: "Greeting", Component: GreetingItem });
-  return () => {};
+  const cleanups = [
+    client.addScreen({
+      id: "sessions",
+      title: "会话清理与管理",
+      Component: SessionManagerScreen,
+    }),
+    client.addSidebarHeaderItem({
+      id: "sessions",
+      title: "会话清理",
+      Component: SessionSidebarEntry,
+    }),
+    client.addSettingsScreen({
+      id: "session-manager-settings",
+      title: "会话清理与管理",
+      icon: "Trash2",
+      Component: SessionManagerSettingsScreen,
+    }),
+    client.addCommandCenterItem({
+      id: "open-session-manager",
+      title: "会话清理与管理",
+      icon: "Trash2",
+      context: "global",
+      keywords: ["session", "clean", "archive", "会话", "清理", "归档"],
+      onSelect: ({ openScreen }) => openScreen({ screenId: "sessions" }),
+    }),
+    client.addSlashCommand({
+      name: "sessions",
+      description: "打开会话清理与管理",
+      argumentHint: "",
+      context: "workspace",
+      onSubmit: ({ openScreen }) => openScreen({ screenId: "sessions" }),
+    }),
+  ];
+  return () => {
+    for (const cleanup of cleanups) cleanup();
+  };
 }

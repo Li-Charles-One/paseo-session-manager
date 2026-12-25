@@ -1,29 +1,7 @@
-<!--
-OVERVIEW.md is required to list your plugin in the registry. Keep it beside
-paseo-plugin.json in your repository at the pinned commit and in your npm package.
-Replace this comment with useful facts before publishing.
+# 会话清理与管理
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
-its install command. README assumes a GitHub audience and includes technical
-details, installation instructions, and badges. Long, AI-generated READMEs leave
-people reading past that material to understand what the plugin does.
+会话清理与管理用于查看 Paseo 会话和底层 CLI 会话，帮助你识别已归档历史、无用残留与磁盘占用，并在确认清单后安全清理。
 
-Write these parts in order, including only what helps someone decide to install:
+页面会把正在使用的会话自动上锁。清理前会展示预计释放空间、待删项目和受保护项目。运行中、未归档、当前调用会话以及有活跃子会话的项目不会被删除。
 
-1. Describe what your plugin is and does in plain terms first.
-2. Explain how it works only when it is not obvious.
-3. Explain setup when needed: settings, accounts, tokens, providers, tools, or
-   other plugins. Include applicable daemon version and operating system
-   requirements. Setup guidance is allowed; installation instructions are not.
-4. Explain capabilities and settings worth understanding, what each option does,
-   what the plugin reads or sends and where, permissions, and known limits.
-
-Length follows complexity; a theme needs one paragraph. Choose headings only
-when they help. Use sentence case and plain factual language, with no em dashes.
-Omit installation commands, badges, changelog, contributing or license sections,
-marketing, and unsupported claims. Avoid implementation filler such as empty
-cleanup functions, theme-token field lists, or lists of absent features.
-
-To translate the overview, add a whole copy beside this file named for the
-language, such as OVERVIEW.zh-CN.md. Readers in that language see it instead.
--->
+设置页提供三个选项，分别控制是否同步清理底层 CLI 文件、是否在侧边栏显示可清理提示，以及全量清理是否包含空会话壳、自动命名助手和无文件残余。
