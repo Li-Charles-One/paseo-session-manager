@@ -14,6 +14,7 @@ import {
 import { scanPaseo, type PaseoScanResult } from "./paseo-scanner";
 import { cliAdapters } from "./adapters/registry";
 import type { ScanPaths } from "./adapters/types";
+import { createProtectionEvaluator } from "./protection";
 
 export const defaultScanPaths = (): ScanPaths => {
   const home = os.homedir();
@@ -41,30 +42,10 @@ let cache:
       snapshot: SessionInventorySnapshot;
     }
   | undefined;
+let cacheGeneration = 0;
 
 function sessionKey(session: Pick<CliSession, "provider" | "id">): string {
   return `cli:${session.provider}:${session.id}`;
-}
-
-function addReason(
-  object: { protected: boolean; protectionReasons: CliSession["protectionReasons"] },
-  reason: CliSession["protectionReasons"][number],
-): boolean {
-  const changed = !object.protected || !object.protectionReasons.includes(reason);
-  object.protected = true;
-  if (!object.protectionReasons.includes(reason)) {
-    object.protectionReasons.push(reason);
-  }
-  return changed;
-}
-
-function isActivePaseoAgent(agent: PaseoAgent): boolean {
-  return (
-    !agent.archivedAt ||
-    agent.lastStatus === "running" ||
-    agent.lastStatus === "idle" ||
-    agent.lastStatus === "initializing"
-  );
 }
 
 function isRunningCliSession(session: CliSession): boolean {
@@ -192,162 +173,31 @@ function protectSessions(
   processes: PaseoScanResult["processes"],
   callerEnv: Record<string, string | undefined>,
 ): void {
-  const sessionsByKey = new Map(sessions.map((session) => [sessionKey(session), session]));
-  const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
-
-  const matchingSessions = (agent: PaseoAgent): CliSession[] =>
-    agent.provider && agent.cliSessionId
-      ? sessions.filter(
-          (session) =>
-            session.provider === agent.provider && session.id === agent.cliSessionId,
-        )
-      : [];
-
-  const addAgentReason = (
-    agent: PaseoAgent,
-    reason: CliSession["protectionReasons"][number],
-  ): void => {
-    addReason(agent, reason);
-  };
-
-  const addSessionReason = (
-    session: CliSession,
-    reason: CliSession["protectionReasons"][number],
-  ): void => {
-    addReason(session, reason);
-  };
-
-  // Direct protection marks are completed before relationship propagation.
+  const runningProcesses = processes.map((process) => ({
+    pid: process.pid,
+    provider: processProvider(process.kind),
+    agentId: process.paseoAgentId,
+    rssBytes: process.rssBytes,
+    elapsed: process.elapsed,
+    command: process.command,
+  }));
+  const evaluator = createProtectionEvaluator(
+    {
+      paseoAgents: agents,
+      cliSessions: sessions,
+      runningProcesses,
+    } as SessionInventorySnapshot,
+    { callerEnv },
+  );
   for (const agent of agents) {
-    if (isActivePaseoAgent(agent)) {
-      addAgentReason(agent, "active_paseo_agent");
-    }
+    const result = evaluator.paseoAgent(agent);
+    agent.protected = result.protected;
+    agent.protectionReasons = result.reasons;
   }
-
-  const callerAgentId = callerEnv.PASEO_AGENT_ID;
-  if (callerAgentId) {
-    const caller = agentsById.get(callerAgentId);
-    if (caller) {
-      addAgentReason(caller, "current_caller_session");
-      for (const session of matchingSessions(caller)) {
-        addSessionReason(session, "current_caller_session");
-      }
-      for (const session of sessions) {
-        if (session.paseoAgentId === caller.id) {
-          addSessionReason(session, "current_caller_session");
-        }
-      }
-    }
-  }
-
-  for (const process of processes) {
-    if (!process.paseoAgentId) {
-      continue;
-    }
-    const agent = process.paseoAgentId
-      ? agentsById.get(process.paseoAgentId)
-      : undefined;
-    if (agent) {
-      addAgentReason(agent, "active_process_detected");
-      for (const session of sessions) {
-        if (
-          session.provider === processProvider(process.kind) &&
-          session.id === agent.cliSessionId
-        ) {
-          addSessionReason(session, "active_process_detected");
-        }
-      }
-    }
-  }
-
   for (const session of sessions) {
-    if (isRunningCliSession(session)) {
-      addSessionReason(session, "running_cli_session");
-    }
-  }
-
-  const callerConversationId = callerEnv.ANTIGRAVITY_CONVERSATION_ID;
-  if (callerConversationId) {
-    for (const agent of agents) {
-      if (
-        agent.provider === "antigravity" &&
-        agent.cliSessionId === callerConversationId
-      ) {
-        addAgentReason(agent, "current_caller_session");
-      }
-    }
-    for (const session of sessions.filter(
-      (session) =>
-        session.provider === "antigravity" && session.id === callerConversationId,
-    )) {
-      addSessionReason(session, "current_caller_session");
-    }
-  }
-
-  // Propagate protection through both graphs until no new mark is added.
-  const maxIterations = Math.max(1, (agents.length + sessions.length) * 4);
-  let changed = true;
-  let iterations = 0;
-  while (changed && iterations < maxIterations) {
-    changed = false;
-    iterations += 1;
-
-    for (const session of sessions) {
-      if (!session.protected) {
-        continue;
-      }
-
-      const directReason = session.protectionReasons.find(
-        (reason) =>
-          reason === "running_cli_session" ||
-          reason === "current_caller_session",
-      );
-      if (directReason) {
-        for (const agent of agents) {
-          if (
-            agent.provider !== session.provider ||
-            agent.cliSessionId !== session.id
-          ) {
-            continue;
-          }
-          changed = addReason(agent, directReason) || changed;
-        }
-      }
-
-      if (session.parentCliSessionId) {
-        const parent = sessionsByKey.get(
-          sessionKey({ provider: session.provider, id: session.parentCliSessionId }),
-        );
-        if (parent) {
-          changed = addReason(parent, "linked_to_active_paseo") || changed;
-        }
-      }
-
-      for (const child of sessions) {
-        if (
-          child.provider === session.provider &&
-          child.parentCliSessionId === session.id &&
-          child.category === "native_subagent"
-        ) {
-          changed = addReason(child, "linked_to_active_paseo") || changed;
-        }
-      }
-    }
-
-    for (const agent of agents) {
-      if (!agent.protected) {
-        continue;
-      }
-      if (agent.parentAgentId) {
-        const parent = agentsById.get(agent.parentAgentId);
-        if (parent) {
-          changed = addReason(parent, "has_active_child_agent") || changed;
-        }
-      }
-      for (const session of matchingSessions(agent)) {
-        changed = addReason(session, "linked_to_active_paseo") || changed;
-      }
-    }
+    const result = evaluator.cliSession(session);
+    session.protected = result.protected;
+    session.protectionReasons = result.reasons;
   }
 }
 
@@ -382,13 +232,6 @@ function buildReclaimSets(
     ) {
       addSessionKey(standalone, session);
     }
-    if (
-      !session.protected &&
-      session.category === "native_subagent" &&
-      !session.paseoAgentId
-    ) {
-      addSessionKey(total, session);
-    }
   }
 
   for (const session of sessions) {
@@ -405,6 +248,28 @@ function buildReclaimSets(
       if (!child.protected && child.category === "native_subagent") {
         addSessionKey(cleanableArchived, child);
         addSessionKey(total, child);
+      }
+    }
+  }
+
+  let nativeChanged = true;
+  while (nativeChanged) {
+    nativeChanged = false;
+    for (const session of sessions) {
+      if (
+        session.protected ||
+        session.category !== "native_subagent" ||
+        session.paseoAgentId ||
+        total.has(sessionKey(session))
+      ) {
+        continue;
+      }
+      const parent = session.parentCliSessionId
+        ? byKey.get(sessionKey({ provider: session.provider, id: session.parentCliSessionId }))
+        : undefined;
+      if (!session.parentCliSessionId || !parent || total.has(sessionKey(parent))) {
+        addSessionKey(total, session);
+        nativeChanged = true;
       }
     }
   }
@@ -467,6 +332,7 @@ export async function scanSessions(
   options: ScanOptions = {},
 ): Promise<SessionInventorySnapshot> {
   const now = Date.now();
+  const generationAtStart = cacheGeneration;
   const ttl = options.cacheTtlMs ?? 5000;
   const paths = { ...defaultScanPaths(), ...(options.paths ?? {}) };
   const callerEnv = options.callerEnv ?? process.env;
@@ -588,12 +454,19 @@ export async function scanSessions(
     warnings,
     installed,
   });
-  cache = { key, at: now, snapshot };
+  if (generationAtStart === cacheGeneration) {
+    cache = { key, at: now, snapshot };
+  }
   return snapshot;
 }
 
 export function clearScanCache(): void {
   cache = undefined;
+}
+
+export function invalidateScanCache(): void {
+  cacheGeneration += 1;
+  clearScanCache();
 }
 
 export { normalizeTimestampToIso } from "./adapters/types";

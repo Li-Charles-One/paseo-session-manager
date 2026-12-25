@@ -1,5 +1,6 @@
 import type { CliProviderId, CliSession, PaseoAgent } from "../../shared/session-contracts";
 import type { PaseoScanResult } from "../paseo-scanner";
+import type { CommandRunner } from "../cli-runner";
 
 export interface ScanPaths {
   paseoHome: string;
@@ -23,14 +24,50 @@ export interface ScannerContext {
   providerStats?: Map<CliProviderId, ProviderScanStats>;
 }
 
+export interface AdapterRuntime {
+  runner?: CommandRunner;
+  commandRunner?: CommandRunner;
+  paths?: Partial<ScanPaths>;
+  antigravityHome?: string;
+  claudeHome?: string;
+  env?: Record<string, string | undefined>;
+  timeout?: number;
+  timeoutMs?: number;
+  maxBuffer?: number;
+  sessions?: CliSession[] | Map<string, CliSession>;
+}
+
+export function runtimeCommandRunner(runtime: AdapterRuntime): CommandRunner | undefined {
+  return runtime.runner ?? runtime.commandRunner;
+}
+
+export interface AdapterOperationResult {
+  reclaimedBytes?: number;
+  warnings?: string[];
+  succeededIds?: string[];
+  failedIds?: Array<{ id: string; error: string }>;
+}
+
 export interface CliSessionAdapter {
   id: CliProviderId;
   label: string;
   scan(ctx: ScannerContext): Promise<CliSession[]>;
-  deleteSessions?: (ids: string[]) => Promise<void>;
-  archiveSession?: (id: string) => Promise<void>;
-  unarchiveSession?: (id: string) => Promise<void>;
-  compactSessions?: (ids: string[]) => Promise<void>;
+  deleteSessions?: (
+    ids: string[],
+    runtime?: AdapterRuntime,
+  ) => Promise<AdapterOperationResult | void>;
+  archiveSession?: (
+    id: string,
+    runtime?: AdapterRuntime,
+  ) => Promise<AdapterOperationResult | void>;
+  unarchiveSession?: (
+    id: string,
+    runtime?: AdapterRuntime,
+  ) => Promise<AdapterOperationResult | void>;
+  compactSessions?: (
+    ids: string[],
+    runtime?: AdapterRuntime,
+  ) => Promise<AdapterOperationResult | void>;
 }
 
 export function normalizeTimestampToIso(value: unknown): string | undefined {
@@ -119,7 +156,6 @@ export function findPaseoAgent(
   const isActive = (agent: PaseoAgent): boolean =>
     !agent.archivedAt ||
     agent.lastStatus === "running" ||
-    agent.lastStatus === "idle" ||
     agent.lastStatus === "initializing";
   return agents
     .filter(

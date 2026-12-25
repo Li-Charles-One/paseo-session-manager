@@ -257,7 +257,6 @@ function isActiveAgent(agent: PaseoAgent): boolean {
   return (
     !agent.archivedAt ||
     agent.lastStatus === "running" ||
-    agent.lastStatus === "idle" ||
     agent.lastStatus === "initializing"
   );
 }

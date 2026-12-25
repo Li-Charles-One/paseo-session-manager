@@ -7,9 +7,17 @@ import {
   normalizeTimestampToIso,
   rootAgentIdFor,
   sanitizeMetadata,
+  type AdapterOperationResult,
+  type AdapterRuntime,
   type CliSessionAdapter,
+  runtimeCommandRunner,
 } from "./types";
 import { readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
+import {
+  assertCodexSessionId,
+  invokeCommand,
+  resolveBinary,
+} from "../cli-runner";
 
 interface CodexRow extends Record<string, SQLOutputValue> {}
 
@@ -80,14 +88,14 @@ function sourceIndicates(value: unknown, term: string): boolean {
   return false;
 }
 
-async function rolloutSize(
-  rolloutPath: string | undefined,
+async function sessionRecordSize(
+  sessionRecordPath: string | undefined,
 ): Promise<{ bytes: number; missing: boolean }> {
-  if (!rolloutPath) {
+  if (!sessionRecordPath) {
     return { bytes: 0, missing: true };
   }
   try {
-    const stat = await fs.promises.stat(rolloutPath);
+    const stat = await fs.promises.stat(sessionRecordPath);
     return { bytes: stat.size, missing: false };
   } catch {
     return { bytes: 0, missing: true };
@@ -96,9 +104,73 @@ async function rolloutSize(
 
 export { normalizeTimestampToIso } from "./types";
 
+async function deleteCodexSessions(
+  ids: string[],
+  runtime: AdapterRuntime = {},
+): Promise<AdapterOperationResult> {
+  const succeededIds: string[] = [];
+  const failedIds: Array<{ id: string; error: string }> = [];
+  for (const id of ids) {
+    try {
+      const safeId = assertCodexSessionId(id);
+      await invokeCommand(
+        runtimeCommandRunner(runtime),
+        resolveBinary("codex", runtime.env),
+        ["delete", "--force", safeId],
+        { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+      );
+      succeededIds.push(id);
+    } catch (error) {
+      const message = String(error);
+      if (/not found|不存在|missing|会话记录文件/i.test(message)) {
+        failedIds.push({
+          id,
+          error:
+            `Codex 会话记录文件不存在，已安全跳过 ${id}，` +
+            "没有直接修改数据库",
+        });
+      } else {
+        failedIds.push({ id, error: message });
+      }
+    }
+  }
+  return { succeededIds, failedIds };
+}
+
+async function archiveCodexSession(
+  id: string,
+  runtime: AdapterRuntime = {},
+): Promise<AdapterOperationResult> {
+  const safeId = assertCodexSessionId(id);
+  await invokeCommand(
+    runtimeCommandRunner(runtime),
+    resolveBinary("codex", runtime.env),
+    ["archive", safeId],
+    { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+  );
+  return { succeededIds: [safeId] };
+}
+
+async function unarchiveCodexSession(
+  id: string,
+  runtime: AdapterRuntime = {},
+): Promise<AdapterOperationResult> {
+  const safeId = assertCodexSessionId(id);
+  await invokeCommand(
+    runtimeCommandRunner(runtime),
+    resolveBinary("codex", runtime.env),
+    ["unarchive", safeId],
+    { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+  );
+  return { succeededIds: [safeId] };
+}
+
 export const codexAdapter: CliSessionAdapter = {
   id: "codex",
   label: "Codex",
+  deleteSessions: deleteCodexSessions,
+  archiveSession: archiveCodexSession,
+  unarchiveSession: unarchiveCodexSession,
   async scan(ctx) {
     const dbFile = path.join(ctx.paths.codexHome, "state_5.sqlite");
     const rows: CodexRow[] = [];
@@ -158,8 +230,8 @@ export const codexAdapter: CliSessionAdapter = {
       const source = parseSource(row.source);
       const sourceText = typeof row.source === "string" ? row.source : "";
       const paseo = findPaseoAgent(ctx.paseo.agents, "codex", id);
-      const rolloutPath = stringValue(row.rollout_path);
-      const rollout = await rolloutSize(rolloutPath);
+      const sessionRecordPath = stringValue(row.rollout_path);
+      const sessionRecord = await sessionRecordSize(sessionRecordPath);
       const archivedAt = normalizeTimestampToIso(row.archived_at);
       const archived =
         booleanValue(row.archived) || Boolean(archivedAt);
@@ -169,9 +241,9 @@ export const codexAdapter: CliSessionAdapter = {
       } else if (childIds.has(id) || sourceIndicates(row.source, "thread_spawn")) {
         category = "native_subagent";
       } else if (sourceIndicates(row.source, "guardian") || source?.type === "guardian") {
-        category = rollout.missing ? "ghost_record" : "auto_review";
+        category = sessionRecord.missing ? "ghost_record" : "auto_review";
       } else {
-        category = rollout.missing ? "ghost_record" : "standalone_cli";
+        category = sessionRecord.missing ? "ghost_record" : "standalone_cli";
       }
 
       result.push({
@@ -191,8 +263,8 @@ export const codexAdapter: CliSessionAdapter = {
         stepCount: numberValue(row.step_count),
         tokensUsed: numberValue(row.tokens_used),
         archived,
-        bytes: rollout.bytes,
-        rolloutMissing: rollout.missing,
+        bytes: sessionRecord.bytes,
+        rolloutMissing: sessionRecord.missing,
         createdAt: normalizeTimestampToIso(row.created_at),
         updatedAt: normalizeTimestampToIso(row.updated_at),
         archivedAt,

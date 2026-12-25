@@ -583,7 +583,7 @@ test("scans real INTEGER fixtures, protects six classes and de-duplicates reclai
   assert.ok(snapshot.paseoAgents.find((agent) => agent.id === "active-codex")?.protectionReasons.includes("active_paseo_agent"));
   assert.ok(snapshot.paseoAgents.find((agent) => agent.id === "caller-agent")?.protectionReasons.includes("current_caller_session"));
   assert.ok(snapshot.paseoAgents.find((agent) => agent.id === "process-agent")?.protectionReasons.includes("active_process_detected"));
-  assert.ok(snapshot.paseoAgents.find((agent) => agent.id === "archived-codex")?.protectionReasons.includes("has_active_child_agent"));
+  assert.equal(snapshot.paseoAgents.find((agent) => agent.id === "archived-codex")?.protectionReasons.includes("has_active_child_agent"), false);
   assert.ok(snapshot.paseoAgents.find((agent) => agent.id === "cycle-b")?.protected);
   assert.ok(running?.protectionReasons.includes("running_cli_session"));
   assert.ok(running?.protectionReasons.includes("current_caller_session") === false);
@@ -592,7 +592,7 @@ test("scans real INTEGER fixtures, protects six classes and de-duplicates reclai
       .find((session) => session.id === "codex-process")
       ?.protectionReasons.includes("active_process_detected"),
   );
-  assert.ok(child?.protectionReasons.includes("linked_to_active_paseo"));
+  assert.equal(child?.protectionReasons.includes("linked_to_active_paseo"), false);
   assert.ok(snapshot.cliSessions.find((session) => session.id === "agy-caller")?.protectionReasons.includes("current_caller_session"));
 
   assert.equal(snapshot.paseoAgents.find((agent) => agent.id === "archived-codex")?.workspaceName, "Workspace One");
@@ -611,7 +611,7 @@ test("scans real INTEGER fixtures, protects six classes and de-duplicates reclai
   assert.ok(snapshot.summary.totalReclaimableBytes >= snapshot.summary.cliJunkBytes);
   assert.ok(snapshot.summary.cleanableArchivedBytes <= snapshot.summary.totalReclaimableBytes);
   assert.ok(snapshot.summary.totalReclaimableCount >= snapshot.summary.cliJunkCount);
-  assert.equal(snapshot.summary.cleanableArchivedBytes, 16);
+  assert.equal(snapshot.summary.cleanableArchivedBytes, 46);
   const reclaimableSessionBytes = new Map(
     snapshot.cliSessions
       .filter((session) => session.category === "paseo_archived" || session.category === "native_subagent")
