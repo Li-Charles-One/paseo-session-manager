@@ -7,9 +7,17 @@ import {
   normalizeTimestampToIso,
   rootAgentIdFor,
   sanitizeMetadata,
+  type AdapterOperationResult,
+  type AdapterRuntime,
   type CliSessionAdapter,
+  runtimeCommandRunner,
 } from "./types";
 import { readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
+import {
+  assertSafeSessionId,
+  invokeCommand,
+  resolveBinary,
+} from "../cli-runner";
 
 interface AntigravityRow extends Record<string, SQLOutputValue> {}
 
@@ -77,6 +85,16 @@ async function hasTitleMarker(file: string): Promise<boolean> {
   }
 }
 
+async function antigravitySessionBytes(home: string, id: string): Promise<number> {
+  return (
+    (await fileBytes(path.join(home, "conversations", `${id}.db`))) +
+    (await fileBytes(path.join(home, "conversations", `${id}.db-wal`))) +
+    (await fileBytes(path.join(home, "conversations", `${id}.db-shm`))) +
+    (await dirBytes(path.join(home, "brain", id))) +
+    (await fileBytes(path.join(home, "annotations", `${id}.pbtxt`)))
+  );
+}
+
 function parseWorkspaceUris(value: unknown): unknown {
   if (typeof value !== "string") {
     return value;
@@ -91,9 +109,100 @@ function parseWorkspaceUris(value: unknown): unknown {
 export { normalizeTimestampToIso } from "./types";
 export { dirBytes, hasTitleMarker };
 
+async function deleteAntigravitySessions(
+  ids: string[],
+  runtime: AdapterRuntime = {},
+): Promise<AdapterOperationResult> {
+  const succeededIds: string[] = [];
+  const failedIds: Array<{ id: string; error: string }> = [];
+  const safeIds: string[] = [];
+  for (const id of ids) {
+    try {
+      safeIds.push(assertSafeSessionId(id, "Antigravity"));
+    } catch (error) {
+      failedIds.push({ id, error: String(error) });
+    }
+  }
+  const binary = resolveBinary("agy", runtime.env);
+
+  for (let offset = 0; offset < safeIds.length; offset += 25) {
+    const batch = safeIds.slice(offset, offset + 25);
+    try {
+      await invokeCommand(
+        runtimeCommandRunner(runtime),
+        binary,
+        ["conversations", "clean", "--yes", ...batch],
+        { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+      );
+      succeededIds.push(...batch);
+    } catch (error) {
+      for (const id of batch) {
+        try {
+          await invokeCommand(
+            runtimeCommandRunner(runtime),
+            binary,
+            ["conversations", "clean", "--yes", id],
+            { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+          );
+          succeededIds.push(id);
+        } catch (itemError) {
+          failedIds.push({ id, error: String(itemError) });
+        }
+      }
+    }
+  }
+  return { succeededIds, failedIds };
+}
+
+async function compactAntigravitySessions(
+  ids: string[],
+  runtime: AdapterRuntime = {},
+): Promise<AdapterOperationResult> {
+  const safeIds: string[] = [];
+  const failedIds: Array<{ id: string; error: string }> = [];
+  for (const id of ids) {
+    try {
+      safeIds.push(assertSafeSessionId(id, "Antigravity"));
+    } catch (error) {
+      failedIds.push({ id, error: String(error) });
+    }
+  }
+  if (safeIds.length === 0) {
+    return { succeededIds: [], failedIds };
+  }
+  const home = runtime.paths?.antigravityHome ?? runtime.antigravityHome;
+  const before = home
+    ? await Promise.all(safeIds.map((id) => antigravitySessionBytes(home, id)))
+    : safeIds.map(() => 0);
+  try {
+    await invokeCommand(
+      runtimeCommandRunner(runtime),
+      resolveBinary("agy", runtime.env),
+      ["conversations", "compact", "--yes", ...safeIds],
+      { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+    );
+  } catch (error) {
+    failedIds.push(...safeIds.map((id) => ({ id, error: String(error) })));
+    return { succeededIds: [], failedIds };
+  }
+  const after = home
+    ? await Promise.all(safeIds.map((id) => antigravitySessionBytes(home, id)))
+    : safeIds.map(() => 0);
+  return {
+    succeededIds: safeIds,
+    failedIds,
+    reclaimedBytes: Math.max(
+      0,
+      before.reduce((sum, bytes, index) => sum + bytes - after[index], 0),
+    ),
+  };
+}
+
 export const antigravityAdapter: CliSessionAdapter = {
   id: "antigravity",
   label: "Antigravity",
+  deleteSessions: deleteAntigravitySessions,
+  compactSessions: compactAntigravitySessions,
   async scan(ctx) {
     const home = ctx.paths.antigravityHome;
     const dbFile = path.join(home, "conversation_summaries.db");

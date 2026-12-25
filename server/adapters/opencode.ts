@@ -7,9 +7,17 @@ import {
   normalizeTimestampToIso,
   rootAgentIdFor,
   sanitizeMetadata,
+  type AdapterOperationResult,
+  type AdapterRuntime,
   type CliSessionAdapter,
+  runtimeCommandRunner,
 } from "./types";
 import { readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
+import {
+  assertSafeSessionId,
+  invokeCommand,
+  resolveBinary,
+} from "../cli-runner";
 
 interface OpenCodeRow extends Record<string, SQLOutputValue> {}
 
@@ -47,9 +55,67 @@ function tokensUsed(row: OpenCodeRow): number | undefined {
 
 export { normalizeTimestampToIso } from "./types";
 
+async function deleteOpenCodeSessions(
+  ids: string[],
+  runtime: AdapterRuntime = {},
+): Promise<AdapterOperationResult> {
+  const succeededIds: string[] = [];
+  const failedIds: Array<{ id: string; error: string }> = [];
+  const safeIds: string[] = [];
+  for (const id of ids) {
+    try {
+      safeIds.push(assertSafeSessionId(id, "OpenCode"));
+    } catch (error) {
+      failedIds.push({ id, error: String(error) });
+    }
+  }
+  const sessionList = runtime.sessions instanceof Map
+    ? [...runtime.sessions.values()]
+    : runtime.sessions ?? [];
+  const sessionByKey = new Map(
+    sessionList.map((session) => [
+      `${session.provider}:${session.id}`,
+      session,
+    ]),
+  );
+  const depthMemo = new Map<string, number>();
+  const depth = (id: string, visiting = new Set<string>()): number => {
+    if (depthMemo.has(id)) {
+      return depthMemo.get(id) ?? 0;
+    }
+    if (visiting.has(id)) {
+      return 0;
+    }
+    visiting.add(id);
+    const session = sessionByKey.get(`opencode:${id}`);
+    const parent = session?.parentCliSessionId;
+    const value = parent && sessionByKey.has(`opencode:${parent}`)
+      ? depth(parent, visiting) + 1
+      : 0;
+    depthMemo.set(id, value);
+    return value;
+  };
+  safeIds.sort((left, right) => depth(right) - depth(left));
+  for (const id of safeIds) {
+    try {
+      await invokeCommand(
+        runtimeCommandRunner(runtime),
+        resolveBinary("opencode", runtime.env),
+        ["session", "delete", id],
+        { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+      );
+      succeededIds.push(id);
+    } catch (error) {
+      failedIds.push({ id, error: String(error) });
+    }
+  }
+  return { succeededIds, failedIds };
+}
+
 export const opencodeAdapter: CliSessionAdapter = {
   id: "opencode",
   label: "OpenCode",
+  deleteSessions: deleteOpenCodeSessions,
   async scan(ctx) {
     const dbFile = path.join(ctx.paths.opencodeHome, "opencode.db");
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
