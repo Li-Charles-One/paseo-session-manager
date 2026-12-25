@@ -1,0 +1,33 @@
+{
+  "name": "paseo-session-manager",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Self-explanatory session manager and deep archive cleaner for Paseo and underlying CLIs (Antigravity, Codex, OpenCode, Claude).",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "audit:client": "node -e 'const fs=require(\"fs\"),path=require(\"path\");const rx=/document\\.|window\\.|localStorage|navigator\\.|<(div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|canvas|video|audio|ul|ol|li|h[1-6]|table|thead|tbody|tr|td|th|section|article|header|footer|main|nav|aside|pre|code|strong|em|br|hr)[ \\/>]|<\\/[a-z]+>|className=|onClick=/;function walk(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);if(e.isDirectory())walk(p);else if(/\\.tsx?$/.test(e.name)&&p!==path.join(\"client\",\"web.ts\")){const s=fs.readFileSync(p,\"utf8\");const m=s.match(rx);if(m){console.error(\"DOM/HTML forbidden in\",p,\"matched:\",m[0]);process.exit(1);}}}}walk(\"client\");console.log(\"client audit ok\");'"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.22.4",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.20.5",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}
