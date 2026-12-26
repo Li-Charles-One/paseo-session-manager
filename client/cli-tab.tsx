@@ -16,6 +16,7 @@ import {
   type CliProviderId,
   type CliSession,
   type SessionInventorySnapshot,
+  isCleanableJunkCliCategory,
 } from "../shared/session-contracts";
 import {
   ActionButton,
@@ -83,12 +84,14 @@ export function CliTab({
           (kind === "protected"
             ? session.protected
             : kind === "cleanable"
-              ? !session.protected && session.category !== "standalone_cli"
+              ? !session.protected &&
+                (session.category === "paseo_archived" ||
+                  isCleanableJunkCliCategory(session.category))
               : kind === "junk"
-                ? ["empty_shell", "title_helper", "ghost_record"].includes(
-                    session.category,
-                  )
-                : session.category === "standalone_cli");
+                ? !session.protected && isCleanableJunkCliCategory(session.category)
+                : session.category === "standalone_cli" ||
+                  session.category === "auto_review" ||
+                  session.category === "paseo_orphan");
         const haystack =
           `${session.title ?? ""} ${session.id} ${session.cwd ?? ""}`.toLowerCase();
         return (
@@ -402,6 +405,8 @@ function CliRow({
         )}
         {session.provider === "antigravity" &&
         session.bytes >= 5 * 1024 * 1024 &&
+        session.category !== "orphan_files" &&
+        session.metadata?.diskOnly !== true &&
         !protectedItem ? (
           <ActionButton
             theme={theme}

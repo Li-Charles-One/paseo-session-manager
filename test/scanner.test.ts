@@ -10,11 +10,16 @@ import {
   scanSessionsRpc,
 } from "../shared/session-contracts";
 import { normalizeTimestampToIso } from "../server/adapters/types";
+import { antigravityAdapter } from "../server/adapters/antigravity";
+import { codexAdapter } from "../server/adapters/codex";
+import { opencodeAdapter } from "../server/adapters/opencode";
+import { claudeAdapter } from "../server/adapters/claude";
 import { inspectProcesses } from "../server/process-inspector";
 import { extractCliSessionId } from "../server/paseo-scanner";
 import { scanSessions, clearScanCache } from "../server/scanner";
 import {
   hasTable,
+  hasTableWithColumns,
   isBusyError,
   readProjectedRows,
   withSqliteReadOnly,
@@ -597,13 +602,13 @@ test("scans real INTEGER fixtures, protects six classes and de-duplicates reclai
   assert.ok(snapshot.runningProcesses.every((process) => process.rssBytes > 0));
   assert.ok(snapshot.runningProcesses.some((process) => process.provider === "codex" && process.agentId === "process-agent"));
 
-  assert.equal(snapshot.summary.cliJunkCount, 3);
+  assert.equal(snapshot.summary.cliJunkCount, 2);
   assert.ok(snapshot.summary.standaloneCliCount >= 1);
   assert.ok(snapshot.summary.totalReclaimableCount < snapshot.cliSessions.length);
   assert.ok(snapshot.summary.totalReclaimableBytes >= snapshot.summary.cliJunkBytes);
   assert.ok(snapshot.summary.cleanableArchivedBytes <= snapshot.summary.totalReclaimableBytes);
   assert.ok(snapshot.summary.totalReclaimableCount >= snapshot.summary.cliJunkCount);
-  assert.equal(snapshot.summary.cleanableArchivedBytes, 46);
+  assert.equal(snapshot.summary.cleanableArchivedBytes, 472);
   const reclaimableSessionBytes = new Map(
     snapshot.cliSessions
       .filter((session) => session.category === "paseo_archived" || session.category === "native_subagent")
@@ -836,4 +841,253 @@ test("does not warn when Claude projects directory is absent", async () => {
   const snapshot = await scanSessions({ paths, forceRefresh: true, listProcesses: () => "" });
   assert.equal(snapshot.installed.claude, false);
   assert.equal(snapshot.warnings.some((warning) => warning.includes("Claude")), false);
+});
+
+
+test("Antigravity finds unindexed disk residue and counts nested bytes", async () => {
+  const paths = fixture();
+  const orphanId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const brain = path.join(paths.antigravityHome, "brain", orphanId, "deep", "step.bin");
+  fs.mkdirSync(path.dirname(brain), { recursive: true });
+  fs.writeFileSync(brain, "1234567");
+  fs.mkdirSync(path.join(paths.antigravityHome, "annotations"), { recursive: true });
+  fs.writeFileSync(path.join(paths.antigravityHome, "annotations", `${orphanId}.pbtxt`), "abc");
+  const old = new Date(Date.now() - 20 * 60_000);
+  fs.utimesSync(path.join(paths.antigravityHome, "brain", orphanId), old, old);
+  fs.utimesSync(path.join(paths.antigravityHome, "annotations", `${orphanId}.pbtxt`), old, old);
+  addAntigravityFixtures(paths);
+  const sessions = await antigravityAdapter.scan({ paths, warnings: [] });
+  const orphan = sessions.find((session) => session.id === orphanId);
+  assert.equal(orphan?.category, "orphan_files");
+  assert.equal(orphan?.sourceClient, "磁盘孤儿残留");
+  assert.equal(orphan?.bytes, 10);
+  assert.equal(orphan?.metadata?.diskOnly, true);
+});
+
+test("hasTableWithColumns distinguishes missing tables and columns", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-schema-"));
+  temporaryRoots.push(root);
+  const file = path.join(root, "schema.sqlite");
+  const database = createDatabase(file, "CREATE TABLE item (value TEXT);");
+  assert.equal(hasTableWithColumns(database, "item", ["value"]), true);
+  assert.equal(hasTableWithColumns(database, "item", ["id"]), false);
+  assert.equal(hasTableWithColumns(database, "missing", ["id"]), false);
+  database.close();
+});
+
+test("Antigravity missing main table emits no disk orphan and refuses deletion", async () => {
+  const paths = fixture();
+  const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  createDatabase(path.join(paths.antigravityHome, "conversation_summaries.db"), "").close();
+  fs.mkdirSync(path.join(paths.antigravityHome, "brain", id), { recursive: true });
+  fs.writeFileSync(path.join(paths.antigravityHome, "brain", id, "x"), "x");
+  const warnings: string[] = [];
+  const sessions = await antigravityAdapter.scan({ paths, warnings });
+  assert.equal(sessions.some((session) => session.category === "orphan_files"), false);
+  assert.equal(warnings.some((warning) => warning.includes("缺少")), true);
+  const result = await antigravityAdapter.deleteSessions!([id], {
+    paths,
+    sessions: [{ id, provider: "antigravity", category: "orphan_files", bytes: 1, installed: true, protected: false, protectionReasons: [] }],
+  });
+  assert.equal((result?.succeededIds ?? []).length, 0);
+  assert.equal((result?.failedIds ?? []).length, 1);
+  assert.equal(fs.existsSync(path.join(paths.antigravityHome, "brain", id)), true);
+});
+
+test("Codex missing threads.id emits no disk orphan and refuses deletion", async () => {
+  const paths = fixture();
+  const id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  createDatabase(path.join(paths.codexHome, "state_5.sqlite"), "").close();
+  fs.mkdirSync(path.join(paths.codexHome, "sessions", "2026"), { recursive: true });
+  fs.writeFileSync(path.join(paths.codexHome, "sessions", "2026", `${id}.jsonl`), "disk");
+  const warnings: string[] = [];
+  const sessions = await codexAdapter.scan({ paths, warnings });
+  assert.equal(sessions.some((session) => session.category === "orphan_files"), false);
+  assert.equal(warnings.some((warning) => warning.includes("threads.id")), true);
+  const result = await codexAdapter.deleteSessions!([id], {
+    paths,
+    sessions: [{ id, provider: "codex", category: "orphan_files", bytes: 4, installed: true, protected: false, protectionReasons: [] }],
+  });
+  assert.equal((result?.succeededIds ?? []).length, 0);
+  assert.equal((result?.failedIds ?? []).length, 1);
+  assert.equal(fs.existsSync(path.join(paths.codexHome, "sessions", "2026", `${id}.jsonl`)), true);
+});
+
+test("Codex indexed rollout falls back to archived disk JSONL", async () => {
+  const paths = fixture();
+  const id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const database = createDatabase(path.join(paths.codexHome, "state_5.sqlite"), "CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER);");
+  database.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(id, path.join(paths.codexHome, "gone.jsonl"), 0);
+  database.close();
+  const file = path.join(paths.codexHome, "archived_sessions", "2026", `rollout-2026-12-26T10-00-00-${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "archived rollout");
+  const sessions = await codexAdapter.scan({ paths, warnings: [] });
+  const session = sessions.find((item) => item.id === id);
+  assert.equal(session?.category, "standalone_cli");
+  assert.equal(session?.archived, true);
+  assert.equal(session?.bytes, Buffer.byteLength("archived rollout"));
+});
+
+test("Antigravity deep transcript mtime protects an old top-level directory", async () => {
+  const paths = fixture();
+  const id = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+  createDatabase(path.join(paths.antigravityHome, "conversation_summaries.db"), "CREATE TABLE conversation_summaries (conversation_id TEXT);").close();
+  const transcript = path.join(paths.antigravityHome, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, "recent");
+  const old = new Date(Date.now() - 30 * 60_000);
+  fs.utimesSync(path.join(paths.antigravityHome, "brain", id), old, old);
+  const recent = new Date(Date.now() - 60_000);
+  fs.utimesSync(transcript, recent, recent);
+  const sessions = await antigravityAdapter.scan({ paths, warnings: [] });
+  const orphan = sessions.find((session) => session.id === id);
+  assert.equal(orphan?.category, "orphan_files");
+  assert.equal(orphan?.metadata?.recentActivity, true);
+});
+
+test("Codex active turn metadata survives seconds and milliseconds timestamps", async () => {
+  const paths = fixture();
+  const first = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+  const second = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+  const database = createDatabase(path.join(paths.codexHome, "state_5.sqlite"), "CREATE TABLE threads (id TEXT, rollout_path TEXT);");
+  database.prepare("INSERT INTO threads VALUES (?, ?)").run(first, "");
+  database.prepare("INSERT INTO threads VALUES (?, ?)").run(second, "");
+  database.close();
+  const catalog = createDatabase(path.join(paths.codexHome, "sqlite", "codex.db"), "CREATE TABLE active_chat_turns (thread_id TEXT, observed_at_ms INTEGER);");
+  catalog.prepare("INSERT INTO active_chat_turns VALUES (?, ?)").run(first, Math.floor(Date.now() / 1000));
+  catalog.prepare("INSERT INTO active_chat_turns VALUES (?, ?)").run(second, Date.now());
+  catalog.close();
+  const sessions = await codexAdapter.scan({ paths, warnings: [] });
+  assert.equal(sessions.find((session) => session.id === first)?.metadata?.activeTurn, true);
+  assert.equal(sessions.find((session) => session.id === second)?.metadata?.activeTurn, true);
+});
+
+test("OpenCode aggregates message and part bytes and marks busy sessions", async () => {
+  const paths = fixture();
+  const database = createDatabase(path.join(paths.opencodeHome, "opencode.db"), "CREATE TABLE session_v2 (id TEXT, time_busy INTEGER, time_idle INTEGER); CREATE TABLE session_message (session_id TEXT, data BLOB); CREATE TABLE session_part (session_id TEXT, data BLOB);");
+  database.prepare("INSERT INTO session_v2 VALUES (?, ?, ?)").run("open-bytes", 20, 5);
+  database.prepare("INSERT INTO session_message VALUES (?, ?)").run("open-bytes", Buffer.from("1234"));
+  database.prepare("INSERT INTO session_part VALUES (?, ?)").run("open-bytes", Buffer.from("567890"));
+  database.close();
+  const sessions = await opencodeAdapter.scan({ paths, warnings: [] });
+  const session = sessions.find((item) => item.id === "open-bytes");
+  assert.equal(session?.bytes, 10);
+  assert.equal(session?.metadata?.busy, true);
+});
+
+test("Claude discovers native subagent headers and removes only empty session directories", async () => {
+  const paths = fixture();
+  const file = path.join(paths.claudeHome, "projects", "project", "parent", "subagents", "child.jsonl");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { cwd: "/work" } }) + "\n" + JSON.stringify({ type: "user", message: { content: "subtask title" } }));
+  const sessions = await claudeAdapter.scan({ paths, warnings: [] });
+  const session = sessions[0];
+  assert.equal(session?.category, "native_subagent");
+  assert.equal(session?.parentCliSessionId, "parent");
+  assert.equal(session?.cwd, "/work");
+  assert.equal(session?.title, "subtask title");
+  const result = await claudeAdapter.deleteSessions?.(["child"], { paths, sessions });
+  assert.deepEqual(result?.failedIds, []);
+  assert.equal(fs.existsSync(path.join(paths.claudeHome, "projects", "project")), true);
+  assert.equal(fs.existsSync(path.join(paths.claudeHome, "projects", "project", "parent")), false);
+});
+
+test("Paseo orphan relinking only applies to missing standalone CLI cwd", async () => {
+  const paths = fixture();
+  const database = createDatabase(path.join(paths.codexHome, "state_5.sqlite"), "CREATE TABLE threads (id TEXT, rollout_path TEXT, source TEXT, cwd TEXT);");
+  const missing = path.join(paths.paseoHome, ".paseo", "worktrees", "gone");
+  const standaloneRollout = path.join(paths.codexHome, "standalone.jsonl");
+  const desktopRollout = path.join(paths.codexHome, "desktop.jsonl");
+  const childRollout = path.join(paths.codexHome, "child.jsonl");
+  fs.writeFileSync(standaloneRollout, "standalone");
+  fs.writeFileSync(desktopRollout, "desktop");
+  fs.writeFileSync(childRollout, "child");
+  database.prepare("INSERT INTO threads VALUES (?, ?, ?, ?)").run("standalone", standaloneRollout, "exec", missing);
+  database.prepare("INSERT INTO threads VALUES (?, ?, ?, ?)").run("desktop", desktopRollout, "vscode", missing);
+  database.prepare("INSERT INTO threads VALUES (?, ?, ?, ?)").run("child", childRollout, "thread_spawn", missing);
+  database.close();
+  clearScanCache();
+  const snapshot = await scanSessions({ paths, forceRefresh: true, listProcesses: () => "" });
+  assert.equal(snapshot.cliSessions.find((session) => session.id === "standalone")?.category, "paseo_orphan");
+  assert.notEqual(snapshot.cliSessions.find((session) => session.id === "desktop")?.category, "paseo_orphan");
+  assert.notEqual(snapshot.cliSessions.find((session) => session.id === "child")?.category, "paseo_orphan");
+});
+
+test("Antigravity immutable WAL fallback keeps rows and suppresses disk orphans", async () => {
+  const paths = fixture();
+  const id = "12121212-1212-1212-1212-121212121212";
+  const database = createDatabase(path.join(paths.antigravityHome, "conversation_summaries.db"), "CREATE TABLE conversation_summaries (conversation_id TEXT, step_count INTEGER);");
+  database.prepare("INSERT INTO conversation_summaries VALUES (?, ?)").run(id, 0);
+  database.close();
+  const orphanId = "13131313-1313-1313-1313-131313131313";
+  fs.mkdirSync(path.join(paths.antigravityHome, "brain", orphanId), { recursive: true });
+  fs.writeFileSync(path.join(paths.antigravityHome, "brain", orphanId, "x"), "x");
+  const prototype = DatabaseSync.prototype as unknown as { prepare: (...args: unknown[]) => unknown };
+  const originalPrepare = prototype.prepare;
+  let injected = false;
+  prototype.prepare = function(this: unknown, ...args: unknown[]): unknown {
+    if (!injected) {
+      injected = true;
+      throw { errcode: 264 };
+    }
+    return originalPrepare.apply(this, args);
+  };
+  try {
+    const warnings: string[] = [];
+    const sessions = await antigravityAdapter.scan({ paths, warnings });
+    const retained = sessions.find((session) => session.id === id);
+    assert.equal(retained?.category, "standalone_cli");
+    assert.equal(sessions.some((session) => session.id === orphanId), false);
+    assert.equal(warnings.some((warning) => warning.includes("WAL 回退")), true);
+  } finally {
+    prototype.prepare = originalPrepare;
+  }
+});
+
+test("Antigravity disk cleanup rejects a symlink before removing the brain directory", async () => {
+  const paths = fixture();
+  const id = "14141414-1414-1414-1414-141414141414";
+  createDatabase(path.join(paths.antigravityHome, "conversation_summaries.db"), "CREATE TABLE conversation_summaries (conversation_id TEXT);").close();
+  fs.mkdirSync(path.join(paths.antigravityHome, "brain", id), { recursive: true });
+  fs.mkdirSync(path.join(paths.antigravityHome, "annotations"), { recursive: true });
+  const outside = path.join(paths.antigravityHome, "outside.pbtxt");
+  fs.writeFileSync(outside, "outside");
+  fs.symlinkSync(outside, path.join(paths.antigravityHome, "annotations", `${id}.pbtxt`));
+  const result = await antigravityAdapter.deleteSessions!([id], {
+    paths,
+    sessions: [{ id, provider: "antigravity", category: "orphan_files", bytes: 1, installed: true, protected: false, protectionReasons: [] }],
+  });
+  assert.equal((result?.succeededIds ?? []).length, 0);
+  assert.equal(fs.existsSync(path.join(paths.antigravityHome, "brain", id)), true);
+  assert.equal((result?.failedIds?.[0]?.error ?? "").includes(paths.antigravityHome), false);
+});
+
+test("Antigravity deletion succeeds when its home disappeared after the CLI command", async () => {
+  const paths = fixture();
+  fs.rmSync(paths.antigravityHome, { recursive: true, force: true });
+  const calls: string[] = [];
+  const result = await antigravityAdapter.deleteSessions!(["15151515-1515-1515-1515-151515151515"], {
+    paths,
+    sessions: [{ id: "15151515-1515-1515-1515-151515151515", provider: "antigravity", category: "standalone_cli", bytes: 1, installed: true, protected: false, protectionReasons: [] }],
+    runner: async (_command, args) => { calls.push(...args); return { stdout: "", stderr: "" }; },
+  });
+  assert.deepEqual(result?.failedIds ?? [], []);
+  assert.deepEqual(result?.succeededIds ?? [], ["15151515-1515-1515-1515-151515151515"]);
+  assert.equal(calls[0], "conversations");
+});
+
+test("Codex disk cleanup rejects a symlink home without exposing its path", async () => {
+  const paths = fixture();
+  const id = "16161616-1616-1616-1616-161616161616";
+  const outside = path.join(path.dirname(paths.codexHome), "codex-outside");
+  fs.mkdirSync(outside, { recursive: true });
+  fs.rmSync(paths.codexHome, { recursive: true, force: true });
+  fs.symlinkSync(outside, paths.codexHome, "dir");
+  const result = await codexAdapter.deleteSessions!([id], {
+    paths,
+    sessions: [{ id, provider: "codex", category: "orphan_files", bytes: 1, installed: true, protected: false, protectionReasons: [] }],
+  });
+  assert.equal((result?.succeededIds ?? []).length, 0);
+  assert.equal((result?.failedIds?.[0]?.error ?? "").includes(paths.codexHome), false);
 });

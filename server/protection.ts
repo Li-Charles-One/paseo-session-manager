@@ -62,7 +62,10 @@ function runningCliStatus(session: CliSession): boolean {
     status === "CASCADE_RUN_STATUS_RUNNING" ||
     notFullyIdle === 1 ||
     notFullyIdle === "1" ||
-    notFullyIdle === true
+    notFullyIdle === true ||
+    session.metadata?.activeTurn === true ||
+    session.metadata?.busy === true ||
+    session.metadata?.recentActivity === true
   );
 }
 

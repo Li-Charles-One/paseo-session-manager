@@ -32,6 +32,8 @@ export function plainCategoryLabel(category: CliSessionCategory): string {
     standalone_cli: "独立命令行",
     auto_review: "自动审核",
     native_subagent: "原生子会话",
+    paseo_orphan: "Paseo 已删残留",
+    orphan_files: "无索引磁盘残留",
   };
   return labels[category] ?? cliCategoryLabelZh(category);
 }

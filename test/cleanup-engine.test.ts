@@ -380,7 +380,7 @@ test("五种 preset 去重体积并保护活跃树与 CLI", async () => {
   );
   assert.deepEqual(
     allPreview.cliTargets.map((item) => item.id).sort(),
-    ["agy-archived", "junk", "orphan"].sort(),
+    ["agy-archived", "junk"].sort(),
   );
   const treePreview = await previewCleanup(
     {
@@ -1131,7 +1131,7 @@ test("all_cleanable 严格按设置和父 CLI 关系选原生子会话", async (
   );
   assert.deepEqual(
     included.cliTargets.map((item) => item.id).sort(),
-    ["selected-parent", "selected-child", "orphan-native", "nested-orphan-child"].sort(),
+    ["selected-parent", "selected-child"].sort(),
   );
   const excluded = await previewCleanup(
     {
@@ -1413,4 +1413,45 @@ test("index.server 装配全部 RPC、settings、钩子并可触发懒加载", a
   cleanup();
   assert.equal(hookCleanups.length, 6);
   assert.equal(handles.filter((item) => item === "hook-cleanup").length, 6);
+});
+
+test("磁盘孤儿拒绝 archive 和 compact", async () => {
+  const current = snapshot([], [
+    cliSession("orphan-disk", {
+      category: "orphan_files",
+      provider: "antigravity",
+      metadata: { diskOnly: true },
+    }),
+  ]);
+  const deps = { scan: async () => current, callerEnv: {} };
+  const archive = await runCliSessionAction(
+    { provider: "antigravity", sessionId: "orphan-disk", action: "archive" },
+    deps,
+  );
+  const compact = await runCliSessionAction(
+    { provider: "antigravity", sessionId: "orphan-disk", action: "compact" },
+    deps,
+  );
+  assert.equal(archive.ok, false);
+  assert.equal(compact.ok, false);
+  assert.match(archive.message, /磁盘孤儿/);
+  assert.match(compact.message, /磁盘孤儿/);
+});
+
+test("cleanup preview keeps junk and all-cleanable counts aligned", async () => {
+  const agents = [paseoAgent("archived")];
+  const sessions = [
+    cliSession("agy-archived", { bytes: 12 }),
+    cliSession("empty", { category: "empty_shell", paseoAgentId: undefined, bytes: 3 }),
+    cliSession("orphan", { category: "paseo_orphan", paseoAgentId: undefined, bytes: 7 }),
+    cliSession("ghost", { category: "ghost_record", paseoAgentId: undefined, bytes: 9 }),
+  ];
+  const current = snapshot(agents, sessions);
+  const deps = depsFor(current, []);
+  const junk = await previewCleanup({ preset: "cli_junk", cascadeDeleteCli: false, includeNativeSubagents: false }, deps);
+  const all = await previewCleanup({ preset: "all_cleanable", cascadeDeleteCli: true, includeNativeSubagents: true }, deps);
+  assert.deepEqual(junk.cliTargets.map((target) => target.id), ["empty"]);
+  assert.equal(all.totalTargetCount, all.paseoTargets.length + all.cliTargets.length);
+  assert.equal(all.cliTargets.some((target) => target.id === "orphan"), false);
+  assert.equal(all.cliTargets.some((target) => target.id === "ghost"), false);
 });

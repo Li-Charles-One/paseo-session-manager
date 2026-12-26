@@ -101,10 +101,10 @@ async function openWithRetry(
   throw lastError;
 }
 
-export async function withSqliteReadOnly<T>(
+export async function withSqliteReadOnlyDetailed<T>(
   dbPath: string,
   callback: SqliteReadCallback<T>,
-): Promise<T> {
+): Promise<{ value: T; immutableFallback: boolean }> {
   let lastError: unknown;
   let immutableFallback = false;
 
@@ -116,7 +116,8 @@ export async function withSqliteReadOnly<T>(
       db = opened.db;
       immutable = opened.immutable;
       immutableFallback = immutable;
-      return await callback(db);
+      const value = await callback(db);
+      return { value, immutableFallback };
     } catch (error) {
       lastError = error;
       if (!immutable && isWalRecoveryError(error, dbPath)) {
@@ -138,6 +139,13 @@ export async function withSqliteReadOnly<T>(
   }
 
   throw lastError;
+}
+
+export async function withSqliteReadOnly<T>(
+  dbPath: string,
+  callback: SqliteReadCallback<T>,
+): Promise<T> {
+  return (await withSqliteReadOnlyDetailed(dbPath, callback)).value;
 }
 
 export function readRows<T extends SqliteRow = SqliteRow>(
@@ -212,6 +220,19 @@ export function hasTable(db: DatabaseSync, table: string): boolean {
       table,
     ]).length > 0
   );
+}
+
+export function hasTableWithColumns(
+  db: DatabaseSync,
+  table: string,
+  requiredColumns: string[],
+): boolean {
+  if (!hasTable(db, table)) return false;
+  const columns = tableColumns(db, table);
+  return requiredColumns.every((column) => {
+    assertIdentifier(column, "列");
+    return columns.has(column);
+  });
 }
 
 export function readRowsIfTable<T extends SqliteRow = SqliteRow>(

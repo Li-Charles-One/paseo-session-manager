@@ -5,9 +5,17 @@ import {
   type AdapterOperationResult,
   type AdapterRuntime,
   type CliSessionAdapter,
+  normalizeTimestampToIso,
 } from "./types";
 import { mapWithConcurrency } from "../concurrency";
 import { assertSafeSessionId } from "../cli-runner";
+
+function safeError(error: unknown, fallback = "文件操作失败"): string {
+  const code = error && typeof error === "object" && "code" in error
+    ? String((error as { code?: unknown }).code ?? "")
+    : "";
+  return code ? `${fallback}（${code}）` : fallback;
+}
 
 async function files(dir: string, output: string[] = []): Promise<string[]> {
   let entries: fs.Dirent[];
@@ -64,6 +72,73 @@ async function claudeJsonlFiles(
   return output;
 }
 
+interface ClaudeHeader {
+  cwd?: string;
+  gitBranch?: string;
+  timestamp?: string;
+  title?: string;
+}
+
+async function readClaudeHeader(file: string): Promise<ClaudeHeader> {
+  let handle: fs.promises.FileHandle | undefined;
+  let text: string;
+  try {
+    handle = await fs.promises.open(file, "r");
+    const buffer = Buffer.alloc(4096);
+    const result = await handle.read(buffer, 0, buffer.length, 0);
+    text = buffer.subarray(0, result.bytesRead).toString("utf8");
+  } catch {
+    return {};
+  } finally {
+    try { await handle?.close(); } catch { /* file may disappear */ }
+  }
+  let cwd: string | undefined;
+  let gitBranch: string | undefined;
+  let timestamp: string | undefined;
+  let title: string | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try { value = JSON.parse(line); } catch { continue; }
+    if (!value || typeof value !== "object") continue;
+    const record = value as Record<string, unknown>;
+    const nestedPayload = record.payload && typeof record.payload === "object"
+      ? record.payload as Record<string, unknown> : undefined;
+    const sessionMeta = record.session_meta && typeof record.session_meta === "object"
+      ? record.session_meta as Record<string, unknown> : undefined;
+    const payload = nestedPayload ?? sessionMeta ?? record;
+    if (!cwd && typeof (payload.cwd ?? record.cwd) === "string") cwd = (payload.cwd ?? record.cwd) as string;
+    if (!gitBranch && typeof (payload.gitBranch ?? record.gitBranch) === "string") gitBranch = (payload.gitBranch ?? record.gitBranch) as string;
+    const timestampValue = payload.timestamp ?? record.timestamp;
+    if (!timestamp && (typeof timestampValue === "string" || typeof timestampValue === "number")) {
+      timestamp = String(timestampValue);
+    }
+    const message = record.message && typeof record.message === "object"
+      ? record.message as Record<string, unknown> : undefined;
+    const role = record.type === "user" || message?.role === "user";
+    const content = message?.content ?? payload.content;
+    if (!title && role) {
+      const raw = typeof content === "string" ? content :
+        Array.isArray(content) ? content.map((item) => {
+          if (typeof item === "string") return item;
+          return typeof item === "object" && item && typeof (item as Record<string, unknown>).text === "string"
+            ? (item as Record<string, unknown>).text as string : "";
+        }).join(" ") : "";
+      const compact = raw.replace(/\s+/g, " ").trim();
+      if (compact) title = compact.slice(0, 120);
+    }
+  }
+  return { cwd, gitBranch, timestamp, title };
+}
+
+function claudeFileInfo(root: string, file: string): { category: CliSession["category"]; parentCliSessionId?: string } {
+  const relative = path.relative(root, file).split(path.sep);
+  if (relative.length >= 4 && relative[relative.length - 2] === "subagents") {
+    return { category: "native_subagent", parentCliSessionId: relative[relative.length - 3] };
+  }
+  return { category: "standalone_cli" };
+}
+
 async function deleteClaudeSessions(
   ids: string[],
   runtime: AdapterRuntime = {},
@@ -83,7 +158,7 @@ async function deleteClaudeSessions(
     try {
       safeIds.push(assertSafeSessionId(id, "Claude"));
     } catch (error) {
-      failedIds.push({ id, error: String(error) });
+      failedIds.push({ id, error: safeError(error, "会话 ID 不安全") });
     }
   }
 
@@ -95,6 +170,16 @@ async function deleteClaudeSessions(
     ],
   });
 
+  let homeStat: fs.Stats;
+  try {
+    homeStat = await fs.promises.lstat(claudeHome);
+  } catch (error) {
+    return failAll(`无法读取 Claude 主目录${safeError(error)}`);
+  }
+  if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+    return failAll("拒绝使用软链形式的 Claude 主目录");
+  }
+
   let rootStat: fs.Stats;
   try {
     rootStat = await fs.promises.lstat(root);
@@ -102,7 +187,7 @@ async function deleteClaudeSessions(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return failAll("Claude projects 目录不存在，未找到会话文件");
     }
-    return failAll(`无法读取 Claude projects 目录: ${String(error)}`);
+    return failAll(`无法读取 Claude projects 目录${safeError(error)}`);
   }
   if (rootStat.isSymbolicLink()) {
     return failAll("拒绝使用软链形式的 Claude projects 目录");
@@ -117,7 +202,7 @@ async function deleteClaudeSessions(
     homeReal = await fs.promises.realpath(claudeHome);
     rootReal = await fs.promises.realpath(root);
   } catch (error) {
-    return failAll(`无法确认 Claude 目录安全边界: ${String(error)}`);
+    return failAll(`无法确认 Claude 目录安全边界${safeError(error)}`);
   }
   if (rootReal !== path.join(homeReal, "projects")) {
     return failAll("Claude projects 目录软链逃出 Claude 主目录");
@@ -151,9 +236,32 @@ async function deleteClaudeSessions(
       for (const resolved of resolvedTargets) {
         await fs.promises.unlink(resolved);
       }
+      const cleanupDirs = new Set<string>();
+      for (const resolved of resolvedTargets) {
+        const subagentsDir = path.dirname(resolved);
+        if (path.basename(subagentsDir) === "subagents") {
+          cleanupDirs.add(subagentsDir);
+          cleanupDirs.add(path.dirname(subagentsDir));
+        }
+      }
+      for (const directory of cleanupDirs) {
+        try {
+          const stat = await fs.promises.lstat(directory);
+          if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+          const real = await fs.promises.realpath(directory);
+          const relative = path.relative(rootReal, real);
+          const segments = relative.split(path.sep).filter(Boolean);
+          if (!relative || relative.startsWith("..") || path.isAbsolute(relative) || segments.length < 2) continue;
+          if ((await fs.promises.readdir(directory)).length === 0) {
+            await fs.promises.rmdir(directory);
+          }
+        } catch {
+          // Empty-shell cleanup is best effort after a successful unlink.
+        }
+      }
       succeededIds.push(id);
     } catch (error) {
-      failedIds.push({ id, error: String(error) });
+      failedIds.push({ id, error: safeError(error, "Claude 删除失败") });
     }
   }
   return { succeededIds, failedIds };
@@ -178,15 +286,23 @@ export const claudeAdapter: CliSessionAdapter = {
     return mapWithConcurrency(sessionFiles, 16, async (file) => {
       const id = path.basename(file, ".jsonl");
       const stat = await fs.promises.stat(file).catch(() => undefined);
+      const header = await readClaudeHeader(file);
+      const relation = claudeFileInfo(root, file);
       return {
         id,
         provider: "claude",
-        category: "standalone_cli",
+        category: relation.category,
+        parentCliSessionId: relation.parentCliSessionId,
+        cwd: header.cwd,
+        metadata: header.gitBranch ? { gitBranch: header.gitBranch } : undefined,
+        title: header.title,
         bytes: stat?.size ?? 0,
+        createdAt: normalizeTimestampToIso(header.timestamp),
         updatedAt: stat ? new Date(stat.mtimeMs).toISOString() : undefined,
         installed,
         protected: false,
         protectionReasons: [],
+        sourceClient: "Claude Code",
       } satisfies CliSession;
     });
   },

@@ -3,7 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import {
   cliProviderLabel,
-  isJunkCliCategory,
+  isCleanableJunkCliCategory,
   type CliProviderId,
   type CliSession,
   type PaseoAgent,
@@ -16,6 +16,7 @@ import {
 } from "./process-inspector";
 import {
   scanPaseoCore,
+  isActiveAgent,
   type PaseoScanResult,
 } from "./paseo-scanner";
 import { cliAdapters } from "./adapters/registry";
@@ -66,16 +67,16 @@ function sessionKey(session: Pick<CliSession, "provider" | "id">): string {
 }
 
 function isRunningCliSession(session: CliSession): boolean {
-  if (session.provider !== "antigravity") {
-    return false;
-  }
   const status = session.metadata?.status;
   const notFullyIdle = session.metadata?.not_fully_idle;
   return (
     status === "CASCADE_RUN_STATUS_RUNNING" ||
     notFullyIdle === 1 ||
     notFullyIdle === "1" ||
-    notFullyIdle === true
+    notFullyIdle === true ||
+    session.metadata?.activeTurn === true ||
+    session.metadata?.busy === true ||
+    session.metadata?.recentActivity === true
   );
 }
 
@@ -106,15 +107,16 @@ function bytesForKeys(keys: Set<string>, byKey: Map<string, CliSession>): number
 }
 
 async function installedProviders(paths: ScanPaths): Promise<Record<CliProviderId, boolean>> {
+  const codexInstalled = fs.promises
+    .readdir(paths.codexHome, { withFileTypes: true })
+    .then((entries) => entries.some((entry) => entry.isFile() && /^state_\d+\.sqlite$/.test(entry.name)))
+    .catch(() => false);
   const checks = await Promise.all([
     fs.promises
       .stat(path.join(paths.antigravityHome, "conversation_summaries.db"))
       .then(() => true)
       .catch(() => false),
-    fs.promises
-      .stat(path.join(paths.codexHome, "state_5.sqlite"))
-      .then(() => true)
-      .catch(() => false),
+    codexInstalled,
     fs.promises
       .stat(path.join(paths.opencodeHome, "opencode.db"))
       .then(() => true)
@@ -166,7 +168,13 @@ function protectSessions(
   }
 }
 
-function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): void {
+async function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): Promise<void> {
+  const paseoManagedCwd = /(?:^|[/\\])\.paseo[/\\](?:worktrees|workspaces|managed)(?:[/\\]|$)/i;
+  const activeCwds = new Set(
+    paseo.agents
+      .filter((agent) => isActiveAgent(agent) && agent.cwd)
+      .map((agent) => path.resolve(agent.cwd as string)),
+  );
   for (const session of sessions) {
     const linked = paseo.agentByProviderSession?.get(
       `${session.provider}:${session.id}`,
@@ -174,8 +182,22 @@ function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): void {
     if (!linked) {
       session.paseoAgentId = undefined;
       session.paseoRootAgentId = undefined;
+      const desktopOrIde = session.sourceClient === "Codex 桌面端" || session.sourceClient === "VS Code / IDE";
+      let missingCwd = false;
+      if (session.cwd && paseoManagedCwd.test(session.cwd) && !activeCwds.has(path.resolve(session.cwd))) {
+        try {
+          await fs.promises.stat(session.cwd);
+        } catch (error) {
+          missingCwd = (error as NodeJS.ErrnoException)?.code === "ENOENT";
+        }
+      }
+      if (session.category === "standalone_cli" && !desktopOrIde && session.cwd && missingCwd) {
+        session.category = "paseo_orphan";
+        session.sourceClient = "Paseo 已删";
+      }
       continue;
     }
+    session.sourceClient = "Paseo";
     session.paseoAgentId = linked.id;
     session.paseoRootAgentId = (
       paseo.rootAgentIdByAgentId ?? paseo.rootAgentById
@@ -220,7 +242,10 @@ function buildReclaimSets(
 
   for (const session of sessions) {
     const key = sessionKey(session);
-    if (!session.protected && isJunkCliCategory(session.category)) {
+    if (
+      !session.protected &&
+      isCleanableJunkCliCategory(session.category)
+    ) {
       junk.add(key);
       total.add(key);
     }
@@ -273,7 +298,7 @@ function buildReclaimSets(
       const parentKey = session.parentCliSessionId
         ? sessionKey({ provider: session.provider, id: session.parentCliSessionId })
         : undefined;
-      return !parentKey || !byKey.has(parentKey) || total.has(parentKey);
+      return parentKey ? total.has(parentKey) : session.sourceClient === "Paseo";
     },
   );
   const visitedNative = new Set<string>();
@@ -473,7 +498,7 @@ async function scanSessionsUncached(
   ]);
   warnings.push(...paseo.warnings);
   const unique = uniqueSessions(adapterResults.flat());
-  linkPaseoAndCli(paseo, unique);
+  await linkPaseoAndCli(paseo, unique);
   protectSessions(paseo.agents, unique, processes, callerEnv);
   applyTreeCliBytes(paseo, unique);
 
@@ -481,7 +506,12 @@ async function scanSessionsUncached(
   const cleanableSets = buildReclaimSets(paseo.agents, unique);
   const junkBytes = bytesForKeys(cleanableSets.junk, byKey);
   const standaloneBytes = bytesForKeys(cleanableSets.standalone, byKey);
-  const cleanableArchivedBytes = bytesForKeys(cleanableSets.cleanableArchived, byKey);
+  const cleanableArchivedBytes = bytesForKeys(cleanableSets.cleanableArchived, byKey) + paseo.agents
+    .filter((agent) => Boolean(agent.archivedAt) && !agent.protected)
+    .reduce((sum, agent) => sum + agent.bytes, 0);
+  const cleanableAgentBytes = paseo.agents
+    .filter((agent) => Boolean(agent.archivedAt) && !agent.protected)
+    .reduce((sum, agent) => sum + agent.bytes, 0);
   const sessionBytes = unique.reduce((sum, session) => sum + session.bytes, 0);
   const databaseBytes = [...providerStats.values()].reduce(
     (sum, stats) => sum + (stats.databaseBytes ?? 0),
@@ -518,10 +548,14 @@ async function scanSessionsUncached(
       cleanableArchivedBytes,
       cliJunkCount: cleanableSets.junk.size,
       cliJunkBytes: junkBytes,
+      paseoOrphanCount: unique.filter((session) => !session.protected && session.category === "paseo_orphan").length,
+      paseoOrphanBytes: unique.filter((session) => !session.protected && session.category === "paseo_orphan").reduce((sum, session) => sum + session.bytes, 0),
+      orphanFilesCount: unique.filter((session) => !session.protected && session.category === "orphan_files").length,
+      orphanFilesBytes: unique.filter((session) => !session.protected && session.category === "orphan_files").reduce((sum, session) => sum + session.bytes, 0),
       standaloneCliCount: cleanableSets.standalone.size,
       standaloneCliBytes: standaloneBytes,
-      totalReclaimableCount: cleanableSets.total.size,
-      totalReclaimableBytes: bytesForKeys(cleanableSets.total, byKey),
+      totalReclaimableCount: paseo.agents.filter((agent) => Boolean(agent.archivedAt) && !agent.protected).length + cleanableSets.total.size,
+      totalReclaimableBytes: bytesForKeys(cleanableSets.total, byKey) + cleanableAgentBytes,
       paseoDbBytes: paseo.dbBytes,
       totalCliDiskBytes: sessionBytes + databaseBytes,
     },

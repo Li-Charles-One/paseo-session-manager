@@ -10,38 +10,39 @@ import {
   runtimeCommandRunner,
 } from "./types";
 import { mapWithConcurrency } from "../concurrency";
-import { readProjectedRows, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
 import {
-  assertCodexSessionId,
-  invokeCommand,
-  resolveBinary,
-} from "../cli-runner";
+  hasTableWithColumns,
+  readProjectedRows,
+  sqliteFileBytes,
+  withSqliteReadOnlyDetailed,
+} from "../sqlite-ro";
+import { assertCodexSessionId, invokeCommand, resolveBinary } from "../cli-runner";
 
 interface CodexRow extends Record<string, SQLOutputValue> {}
+
+function safeError(error: unknown, fallback = "文件操作失败"): string {
+  const code = error && typeof error === "object" && "code" in error
+    ? String((error as { code?: unknown }).code ?? "")
+    : "";
+  return code ? `${fallback}（${code}）` : fallback;
+}
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
-
 function numberValue(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
+  if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "bigint") {
     const converted = Number(value);
     return Number.isFinite(converted) ? converted : undefined;
   }
   return undefined;
 }
-
 function booleanValue(value: unknown): boolean {
   return value === true || value === 1 || value === "1";
 }
-
 function parseSource(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
+  if (typeof value !== "string") return undefined;
   try {
     const parsed = JSON.parse(value) as unknown;
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -51,47 +52,36 @@ function parseSource(value: unknown): Record<string, unknown> | undefined {
     return undefined;
   }
 }
-
-function findNestedString(
-  value: unknown,
-  field: string,
-): string | undefined {
+function findNestedString(value: unknown, field: string): string | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     const record = value as Record<string, unknown>;
     const direct = stringValue(record[field]);
-    if (direct) {
-      return direct;
-    }
+    if (direct) return direct;
     for (const nested of Object.values(record)) {
       const found = findNestedString(nested, field);
-      if (found) {
-        return found;
-      }
+      if (found) return found;
     }
   } else if (Array.isArray(value)) {
     for (const nested of value) {
       const found = findNestedString(nested, field);
-      if (found) {
-        return found;
-      }
+      if (found) return found;
     }
   }
   return undefined;
 }
-
 function sourceIndicates(value: unknown, term: string): boolean {
-  if (typeof value === "string") {
-    return value.toLowerCase().includes(term);
-  }
-  return false;
+  return typeof value === "string" && value.toLowerCase().includes(term);
 }
-
-async function sessionRecordSize(
-  sessionRecordPath: string | undefined,
-): Promise<{ bytes: number; missing: boolean }> {
-  if (!sessionRecordPath) {
-    return { bytes: 0, missing: true };
-  }
+function sourceClientFor(originator: unknown, source: unknown, threadSource: unknown): string {
+  const origin = stringValue(originator)?.toLowerCase();
+  if (origin?.includes("desktop")) return "Codex 桌面端";
+  if (origin && /vscode|cursor|windsurf|ide/i.test(origin)) return "VS Code / IDE";
+  if (origin === "codex_cli_rs" || source === "cli" || source === "exec" || threadSource === "cli" || threadSource === "exec") return "终端 CLI";
+  if (source === "vscode" || threadSource === "vscode") return "VS Code / IDE";
+  return "Codex";
+}
+async function sessionRecordSize(sessionRecordPath: string | undefined): Promise<{ bytes: number; missing: boolean }> {
+  if (!sessionRecordPath) return { bytes: 0, missing: true };
   try {
     const stat = await fs.promises.stat(sessionRecordPath);
     return { bytes: stat.size, missing: false };
@@ -99,188 +89,274 @@ async function sessionRecordSize(
     return { bytes: 0, missing: true };
   }
 }
-
-export { normalizeTimestampToIso } from "./types";
-
-async function deleteCodexSessions(
-  ids: string[],
-  runtime: AdapterRuntime = {},
-): Promise<AdapterOperationResult> {
+async function highestStateFile(codexHome: string): Promise<string> {
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = await fs.promises.readdir(codexHome, { withFileTypes: true });
+  } catch {
+    return path.join(codexHome, "state_5.sqlite");
+  }
+  let highest = -1;
+  let selected: string | undefined;
+  for (const entry of entries) {
+    const match = entry.name.match(/^state_(\d+)\.sqlite$/);
+    if (!match || !entry.isFile()) continue;
+    const version = Number(match[1]);
+    if (version > highest) {
+      highest = version;
+      selected = path.join(codexHome, entry.name);
+    }
+  }
+  return selected ?? path.join(codexHome, "state_5.sqlite");
+}
+async function walkJsonlFiles(root: string, output: string[] = []): Promise<string[]> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch {
+    return output;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const target = path.join(root, entry.name);
+    if (entry.isDirectory()) await walkJsonlFiles(target, output);
+    else if (entry.isFile() && entry.name.endsWith(".jsonl")) output.push(target);
+  }
+  return output;
+}
+function uuidFromJsonl(file: string): string | undefined {
+  return path.basename(file).match(/^(?:rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1];
+}
+async function jsonlHeader(file: string): Promise<Record<string, unknown>> {
+  try {
+    const handle = await fs.promises.open(file, "r");
+    try {
+      const buffer = Buffer.alloc(16 * 1024);
+      const result = await handle.read(buffer, 0, buffer.length, 0);
+      const firstLine = buffer.subarray(0, result.bytesRead).toString("utf8").split(/\r?\n/, 1)[0];
+      const parsed = JSON.parse(firstLine) as Record<string, unknown>;
+      const payload = parsed?.type === "session_meta" && parsed.payload && typeof parsed.payload === "object" ? parsed.payload as Record<string, unknown> : parsed;
+      return payload && typeof payload === "object" ? payload : {};
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return {};
+  }
+}
+interface DiskJsonl { id: string; file: string; archived: boolean; bytes: number; header: Record<string, unknown>; }
+async function discoverDiskJsonl(codexHome: string, stateIds: Set<string>): Promise<DiskJsonl[]> {
+  const output: DiskJsonl[] = [];
+  for (const [directory, archived] of [["sessions", false], ["archived_sessions", true]] as const) {
+    for (const file of await walkJsonlFiles(path.join(codexHome, directory))) {
+      const id = uuidFromJsonl(file);
+      if (!id) continue;
+      const stat = await fs.promises.stat(file).catch(() => undefined);
+      if (stat) output.push({
+        id,
+        file,
+        archived,
+        bytes: stat.size,
+        header: stateIds.has(id.toLowerCase()) ? {} : await jsonlHeader(file),
+      });
+    }
+  }
+  return output;
+}
+function runtimeSession(runtime: AdapterRuntime, id: string): CliSession | undefined {
+  if (runtime.sessions instanceof Map) {
+    return runtime.sessions.get(id) ?? runtime.sessions.get(`codex:${id}`);
+  }
+  return runtime.sessions?.find((session) => session.id === id);
+}
+async function safeDiskDelete(id: string, codexHome: string): Promise<boolean> {
+  const safeId = assertCodexSessionId(id);
+  const homeStat = await fs.promises.lstat(codexHome);
+  if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) throw new Error("Codex 主目录不是安全目录");
+  const homeReal = await fs.promises.realpath(codexHome);
+  const stateFile = await highestStateFile(codexHome);
+  const stateStat = await fs.promises.lstat(stateFile).catch(() => undefined);
+  if (!stateStat || stateStat.isSymbolicLink() || !stateStat.isFile()) throw new Error("Codex 主索引库不可用，已拒绝删除");
+  const verification = await withSqliteReadOnlyDetailed(stateFile, (db) =>
+    (() => {
+      if (!hasTableWithColumns(db, "threads", ["id"])) {
+        throw new Error("Codex 主索引库缺少 threads.id，已拒绝删除");
+      }
+      return readProjectedRows<CodexRow>(db, "threads", ["id"]);
+    })(),
+  );
+  if (verification.immutableFallback) throw new Error("Codex 主索引库使用了不安全回退，已拒绝删除");
+  if (verification.value.some((row) => stringValue(row.id)?.toLowerCase() === safeId.toLowerCase())) {
+    throw new Error("会话已存在于主索引库，已拒绝按磁盘残留删除");
+  }
+  const pending: string[] = [];
+  for (const directory of ["sessions", "archived_sessions"]) {
+    const root = path.join(codexHome, directory);
+    let rootStat: fs.Stats;
+    try { rootStat = await fs.promises.lstat(root); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error(`Codex ${directory} 目录不安全`);
+    const rootReal = await fs.promises.realpath(root);
+    if (rootReal !== path.join(homeReal, directory)) throw new Error(`Codex ${directory} 目录越界`);
+    for (const file of await walkJsonlFiles(root)) {
+      if (uuidFromJsonl(file)?.toLowerCase() !== safeId.toLowerCase()) continue;
+      const stat = await fs.promises.lstat(file);
+      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("拒绝删除软链形式的 Codex 会话文件");
+      const real = await fs.promises.realpath(file);
+      const relative = path.relative(rootReal, real);
+      if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Codex 会话文件越出安全目录");
+      pending.push(real);
+    }
+  }
+  if (pending.length === 0) return false;
+  for (const real of pending) await fs.promises.unlink(real);
+  return true;
+}
+async function deleteCodexSessions(ids: string[], runtime: AdapterRuntime = {}): Promise<AdapterOperationResult> {
   const succeededIds: string[] = [];
   const failedIds: Array<{ id: string; error: string }> = [];
+  const codexHome = runtime.paths?.codexHome ?? (runtime as AdapterRuntime & { codexHome?: string }).codexHome;
   for (const id of ids) {
     try {
       const safeId = assertCodexSessionId(id);
-      await invokeCommand(
-        runtimeCommandRunner(runtime),
-        resolveBinary("codex", runtime.env),
-        ["delete", "--force", safeId],
-        { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
-      );
+      const session = runtimeSession(runtime, id);
+      const diskOnly = session?.category === "orphan_files" || session?.metadata?.diskOnly === true;
+      if (diskOnly) {
+        if (!codexHome) throw new Error("缺少 Codex 主目录，已拒绝删除磁盘孤儿");
+        if (!(await safeDiskDelete(safeId, codexHome))) throw new Error("未找到对应的 Codex 磁盘会话文件");
+      } else {
+        await invokeCommand(runtimeCommandRunner(runtime), resolveBinary("codex", runtime.env), ["delete", "--force", safeId], { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env });
+      }
       succeededIds.push(id);
     } catch (error) {
-      const message = String(error);
-      if (/not found|不存在|missing|会话记录文件/i.test(message)) {
-        failedIds.push({
-          id,
-          error:
-            `Codex 会话记录文件不存在，已安全跳过 ${id}，` +
-            "没有直接修改数据库",
-        });
-      } else {
-        failedIds.push({ id, error: message });
-      }
+      failedIds.push({ id, error: safeError(error, "Codex 删除失败") });
     }
   }
   return { succeededIds, failedIds };
 }
-
-async function archiveCodexSession(
-  id: string,
-  runtime: AdapterRuntime = {},
-): Promise<AdapterOperationResult> {
+export { normalizeTimestampToIso } from "./types";
+async function archiveCodexSession(id: string, runtime: AdapterRuntime = {}): Promise<AdapterOperationResult> {
   const safeId = assertCodexSessionId(id);
-  await invokeCommand(
-    runtimeCommandRunner(runtime),
-    resolveBinary("codex", runtime.env),
-    ["archive", safeId],
-    { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
-  );
+  await invokeCommand(runtimeCommandRunner(runtime), resolveBinary("codex", runtime.env), ["archive", safeId], { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env });
   return { succeededIds: [safeId] };
 }
-
-async function unarchiveCodexSession(
-  id: string,
-  runtime: AdapterRuntime = {},
-): Promise<AdapterOperationResult> {
+async function unarchiveCodexSession(id: string, runtime: AdapterRuntime = {}): Promise<AdapterOperationResult> {
   const safeId = assertCodexSessionId(id);
-  await invokeCommand(
-    runtimeCommandRunner(runtime),
-    resolveBinary("codex", runtime.env),
-    ["unarchive", safeId],
-    { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
-  );
+  await invokeCommand(runtimeCommandRunner(runtime), resolveBinary("codex", runtime.env), ["unarchive", safeId], { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env });
   return { succeededIds: [safeId] };
 }
-
 export const codexAdapter: CliSessionAdapter = {
-  id: "codex",
-  label: "Codex",
-  deleteSessions: deleteCodexSessions,
-  archiveSession: archiveCodexSession,
-  unarchiveSession: unarchiveCodexSession,
+  id: "codex", label: "Codex", deleteSessions: deleteCodexSessions, archiveSession: archiveCodexSession, unarchiveSession: unarchiveCodexSession,
   async scan(ctx) {
-    const dbFile = path.join(ctx.paths.codexHome, "state_5.sqlite");
-    const rows: CodexRow[] = [];
-    const edges: CodexRow[] = [];
+    const dbFile = await highestStateFile(ctx.paths.codexHome);
+    let rows: CodexRow[] = [];
+    let edges: CodexRow[] = [];
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
+    let indexReadable = false;
     if (dbExists) {
       try {
-        await withSqliteReadOnly(dbFile, (db) => {
-          rows.push(
-            ...readProjectedRows<CodexRow>(
-              db,
-              "threads",
-              [
-                "id",
-                "rollout_path",
-                "created_at",
-                "updated_at",
-                "archived_at",
-                "archived",
-                "source",
-                "title",
-                "cwd",
-                "model",
-                "step_count",
-                "tokens_used",
-              ],
-            ),
-          );
-          edges.push(
-            ...readProjectedRows<CodexRow>(
-              db,
-              "thread_spawn_edges",
-              ["parent_thread_id", "child_thread_id"],
-            ),
-          );
+        const detailed = await withSqliteReadOnlyDetailed(dbFile, (db) => {
+          const valid = hasTableWithColumns(db, "threads", ["id"]);
+          return {
+            valid,
+            rows: valid ? readProjectedRows<CodexRow>(db, "threads", ["id", "rollout_path", "created_at", "updated_at", "archived_at", "archived", "source", "title", "cwd", "model", "step_count", "tokens_used", "originator", "git_branch", "attached_thread_parent_id", "thread_source", "name"]) : [],
+          edges: readProjectedRows<CodexRow>(db, "thread_spawn_edges", ["parent_thread_id", "child_thread_id"]),
+          };
         });
-      } catch (error) {
-        ctx.warnings.push(`Codex 数据库读取失败: ${String(error)}`);
-      }
+        rows = detailed.value.rows;
+        edges = detailed.value.edges;
+        if (!detailed.value.valid) {
+          ctx.warnings.push("Codex 主索引库缺少 threads.id，已停止磁盘孤儿判断");
+        } else if (detailed.immutableFallback) {
+          ctx.warnings.push("Codex 主索引库使用 WAL 回退只读快照，保留已读记录并停止磁盘孤儿判断");
+        } else {
+          indexReadable = true;
+        }
+      } catch (error) { ctx.warnings.push(`Codex 数据库读取失败: ${String(error)}`); }
     }
-
-    ctx.providerStats?.set("codex", {
-      databaseBytes: await sqliteFileBytes(dbFile),
-    });
-
+    const catalog = new Map<string, CodexRow>();
+    const activeTurns = new Set<string>();
+    const catalogDb = path.join(ctx.paths.codexHome, "sqlite", "codex.db");
+    const catalogStat = await fs.promises.stat(catalogDb).catch(() => undefined);
+    if (catalogStat) {
+      try {
+        const detailed = await withSqliteReadOnlyDetailed(catalogDb, (db) => ({
+          catalog: readProjectedRows<CodexRow>(db, "local_thread_catalog", ["thread_id", "display_title", "cwd", "source_kind", "thread_source", "originator", "source_created_at", "source_updated_at"]),
+          turns: readProjectedRows<CodexRow>(db, "active_chat_turns", ["thread_id", "observed_at_ms"]),
+        }));
+        for (const row of detailed.value.catalog) {
+            const id = stringValue(row.thread_id); if (id) catalog.set(id, row);
+        }
+        for (const row of detailed.value.turns) {
+            const id = stringValue(row.thread_id); if (!id) continue;
+            const raw = numberValue(row.observed_at_ms);
+            const observed = raw === undefined ? Date.now() : raw < 1e12 ? raw * 1000 : raw;
+            if (Math.abs(Date.now() - observed) <= 2 * 60 * 60 * 1000) activeTurns.add(id);
+        }
+        if (detailed.immutableFallback) {
+          ctx.warnings.push("Codex 辅助数据库使用 WAL 回退只读快照，保留运行态保护记录");
+        }
+      } catch (error) { ctx.warnings.push(`Codex 辅助数据库读取失败: ${String(error)}`); }
+    }
+    const stateIds = new Set(rows.map((row) => stringValue(row.id)?.toLowerCase()).filter((id): id is string => Boolean(id)));
+    const diskFiles = indexReadable ? await discoverDiskJsonl(ctx.paths.codexHome, stateIds) : [];
+    const diskById = new Map<string, DiskJsonl>();
+    for (const file of diskFiles) {
+      const key = file.id.toLowerCase();
+      if (!diskById.has(key)) diskById.set(key, file);
+    }
+    ctx.providerStats?.set("codex", { databaseBytes: await sqliteFileBytes(dbFile) });
     const parentByChild = new Map<string, string>();
     for (const edge of edges) {
-      const child = stringValue(edge.child_thread_id);
-      const parent = stringValue(edge.parent_thread_id);
-      if (child && parent) {
-        parentByChild.set(child, parent);
-      }
+      const child = stringValue(edge.child_thread_id); const parent = stringValue(edge.parent_thread_id);
+      if (child && parent) parentByChild.set(child, parent);
     }
-
-    if (edges.length === 0) {
-      for (const row of rows) {
-        const source = parseSource(row.source);
-        const child = stringValue(row.id);
-        const parent = findNestedString(source, "parent_thread_id");
-        if (child && parent) {
-          parentByChild.set(child, parent);
-        }
-      }
+    for (const row of rows) {
+      const child = stringValue(row.id); const parent = stringValue(row.attached_thread_parent_id) ?? findNestedString(parseSource(row.source), "parent_thread_id");
+      if (child && parent && !parentByChild.has(child)) parentByChild.set(child, parent);
     }
-
     const childIds = new Set(parentByChild.keys());
-    return mapWithConcurrency(rows, 16, async (row): Promise<CliSession | undefined> => {
-      const id = stringValue(row.id);
-      if (!id) {
-        return undefined;
-      }
-
-      const source = parseSource(row.source);
-      const sessionRecordPath = stringValue(row.rollout_path);
-      const sessionRecord = await sessionRecordSize(sessionRecordPath);
+    const sessions = await mapWithConcurrency(rows, 16, async (row): Promise<CliSession | undefined> => {
+      const id = stringValue(row.id); if (!id) return undefined;
+      const source = parseSource(row.source); const catalogRow = catalog.get(id) ?? catalog.get(id.toLowerCase()); const disk = diskById.get(id.toLowerCase());
+      const sessionRecord = await sessionRecordSize(stringValue(row.rollout_path));
       const archivedAt = normalizeTimestampToIso(row.archived_at);
-      const archived =
-        booleanValue(row.archived) || Boolean(archivedAt);
-      let category: CliSession["category"];
-      if (childIds.has(id) || sourceIndicates(row.source, "thread_spawn")) {
-        category = "native_subagent";
-      } else if (sourceIndicates(row.source, "guardian") || source?.type === "guardian") {
-        category = sessionRecord.missing ? "ghost_record" : "auto_review";
-      } else {
-        category = sessionRecord.missing ? "ghost_record" : "standalone_cli";
-      }
-
+      const archived = booleanValue(row.archived) || Boolean(archivedAt) || Boolean(disk?.archived);
+      const missing = sessionRecord.missing && !disk;
+      const category: CliSession["category"] = missing
+        ? "ghost_record"
+        : childIds.has(id) || sourceIndicates(row.source, "thread_spawn")
+          ? "native_subagent"
+          : sourceIndicates(row.source, "guardian") || source?.type === "guardian"
+            ? "auto_review"
+            : "standalone_cli";
+      const originator = row.originator ?? catalogRow?.originator ?? source?.originator;
+      const sourceKind = row.source ?? catalogRow?.source_kind ?? source?.source;
+      const threadSource = row.thread_source ?? catalogRow?.thread_source;
+      const metadata: Record<string, unknown> = {};
+      if (missing) metadata.rolloutMissing = true;
+      if (activeTurns.has(id)) metadata.activeTurn = true;
       return {
-        id,
-        provider: "codex",
-        title: stringValue(row.title),
-        category,
-        subCategory:
-          sourceIndicates(row.source, "guardian") || source?.type === "guardian"
-            ? "guardian"
-            : undefined,
-        parentCliSessionId: parentByChild.get(id),
-        cwd: stringValue(row.cwd),
-        model: stringValue(row.model),
-        stepCount: numberValue(row.step_count),
-        tokensUsed: numberValue(row.tokens_used),
-        archived,
-        bytes: sessionRecord.bytes,
-        rolloutMissing: sessionRecord.missing,
-        createdAt: normalizeTimestampToIso(row.created_at),
-        updatedAt: normalizeTimestampToIso(row.updated_at),
-        archivedAt,
-        installed: Boolean(dbExists),
-        protected: false,
-        protectionReasons: [],
-        ...(sessionRecord.missing ? { metadata: { rolloutMissing: true } } : {}),
+        id, provider: "codex", title: stringValue(row.title) ?? stringValue(row.name) ?? stringValue(catalogRow?.display_title), category,
+        subCategory: sourceIndicates(row.source, "guardian") || source?.type === "guardian" ? "guardian" : undefined,
+        parentCliSessionId: parentByChild.get(id), cwd: stringValue(row.cwd) ?? stringValue(catalogRow?.cwd), model: stringValue(row.model),
+        stepCount: numberValue(row.step_count), tokensUsed: numberValue(row.tokens_used), archived, bytes: sessionRecord.missing ? (disk?.bytes ?? 0) : sessionRecord.bytes, rolloutMissing: missing,
+        createdAt: normalizeTimestampToIso(row.created_at) ?? normalizeTimestampToIso(catalogRow?.source_created_at), updatedAt: normalizeTimestampToIso(row.updated_at) ?? normalizeTimestampToIso(catalogRow?.source_updated_at), archivedAt,
+        sourceClient: sourceClientFor(originator, sourceKind, threadSource), installed: Boolean(dbExists), protected: false, protectionReasons: [], ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
       } as CliSession;
-    }).then((sessions) => sessions.filter((session): session is CliSession => Boolean(session)));
+    }).then((values) => values.filter((session): session is CliSession => Boolean(session)));
+    for (const [id, catalogRow] of catalog) {
+      if (stateIds.has(id.toLowerCase())) continue;
+      const disk = diskById.get(id.toLowerCase());
+      sessions.push({ id, provider: "codex", category: disk ? "orphan_files" : "ghost_record", title: stringValue(catalogRow.display_title), cwd: stringValue(catalogRow.cwd), bytes: disk?.bytes ?? 0, archived: Boolean(disk?.archived), sourceClient: sourceClientFor(catalogRow.originator, catalogRow.source_kind, catalogRow.thread_source), createdAt: normalizeTimestampToIso(catalogRow.source_created_at), updatedAt: normalizeTimestampToIso(catalogRow.source_updated_at), installed: Boolean(catalogStat), protected: false, protectionReasons: [], metadata: { ...(disk ? { diskOnly: true } : { rolloutMissing: true, catalogOnly: true }), ...(activeTurns.has(id) ? { activeTurn: true } : {}) } });
+    }
+    for (const disk of diskFiles) {
+      if (stateIds.has(disk.id.toLowerCase()) || catalog.has(disk.id) || catalog.has(disk.id.toLowerCase())) continue;
+      const header = disk.header;
+      sessions.push({ id: disk.id, provider: "codex", category: "orphan_files", title: stringValue(header.title), cwd: stringValue(header.cwd), bytes: disk.bytes, archived: disk.archived, createdAt: normalizeTimestampToIso(header.timestamp), updatedAt: normalizeTimestampToIso(header.timestamp), sourceClient: sourceClientFor(header.originator, header.source, header.thread_source), installed: Boolean(dbExists), protected: false, protectionReasons: [], metadata: { diskOnly: true, ...(activeTurns.has(disk.id) ? { activeTurn: true } : {}) } });
+    }
+    return sessions;
   },
 };

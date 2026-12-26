@@ -9,7 +9,7 @@ import {
   type CliSessionAdapter,
   runtimeCommandRunner,
 } from "./types";
-import { readProjectedRows, readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
+import { hasColumn, hasTable, readProjectedRows, readRows, readRowsIfTable, sqliteFileBytes, withSqliteReadOnlyDetailed } from "../sqlite-ro";
 import {
   assertSafeSessionId,
   invokeCommand,
@@ -117,14 +117,17 @@ export const opencodeAdapter: CliSessionAdapter = {
     const dbFile = path.join(ctx.paths.opencodeHome, "opencode.db");
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
     const rows: OpenCodeRow[] = [];
+    const byteBySession = new Map<string, number>();
     let projectCount: number | undefined;
     let worktreeCount: number | undefined;
+    let storageReadable = true;
 
     if (dbExists) {
       try {
-        await withSqliteReadOnly(dbFile, (db) => {
-          rows.push(
-            ...readProjectedRows<OpenCodeRow>(
+        const detailed = await withSqliteReadOnlyDetailed(dbFile, (db) => {
+          const localRows: OpenCodeRow[] = [];
+          const localBytes = new Map<string, number>();
+          const v2Rows = readProjectedRows<OpenCodeRow>(
               db,
               "session_v2",
               [
@@ -142,27 +145,103 @@ export const opencodeAdapter: CliSessionAdapter = {
                 "tokens_input",
                 "tokens_output",
                 "tokens_reasoning",
+                "time_busy",
+                "time_idle",
               ],
-            ),
-          );
-          projectCount = rowCount(
+            );
+          localRows.push(...v2Rows);
+          const byId = new Map(v2Rows.map((row) => [stringValue(row.id), row]));
+          for (const row of readProjectedRows<OpenCodeRow>(db, "session", [
+            "id", "parent_id", "directory", "cwd", "title", "model",
+            "time_created", "time_updated", "time_archived", "step_count",
+            "tokens_used", "tokens_input", "tokens_output", "tokens_reasoning",
+            "time_busy", "time_idle",
+          ])) {
+            const id = stringValue(row.id);
+            if (id && !byId.has(id)) {
+              localRows.push(row);
+              byId.set(id, row);
+            }
+          }
+          const aggregateSpecs: Array<{ table: string; data?: boolean }> = [
+            { table: "session_message", data: true },
+            { table: "session_part", data: true },
+            { table: "session_asset" },
+            { table: "blob_v2" },
+          ];
+          for (const spec of aggregateSpecs) {
+            try {
+              if (!hasTable(db, spec.table) || !hasColumn(db, spec.table, "session_id")) continue;
+              const column = spec.data && hasColumn(db, spec.table, "data")
+                ? "SUM(LENGTH(CAST(data AS BLOB)))"
+                : hasColumn(db, spec.table, "bytes") ? "SUM(bytes)" : undefined;
+              if (!column) continue;
+              for (const aggregate of readRows<OpenCodeRow>(db, `SELECT session_id, ${column} AS total_bytes FROM ${spec.table} GROUP BY session_id`)) {
+                const id = stringValue(aggregate.session_id);
+                const bytes = numberValue(aggregate.total_bytes) ?? 0;
+                if (id) localBytes.set(id, (localBytes.get(id) ?? 0) + Math.max(0, bytes));
+              }
+            } catch { /* one corrupt aggregate table does not hide the rest */ }
+          }
+          let localProjectCount: number | undefined;
+          let localWorktreeCount: number | undefined;
+          try { localProjectCount = rowCount(
             readRowsIfTable<OpenCodeRow>(
               db,
               "project",
               "SELECT COUNT(*) AS count FROM project",
             )[0],
-          );
-          worktreeCount = rowCount(
+          ); } catch { /* optional table */ }
+          try { localWorktreeCount = rowCount(
             readRowsIfTable<OpenCodeRow>(
               db,
               "worktree",
               "SELECT COUNT(*) AS count FROM worktree",
             )[0],
-          );
+          ); } catch { /* optional table */ }
+          return { rows: localRows, byteBySession: localBytes, projectCount: localProjectCount, worktreeCount: localWorktreeCount };
         });
+        rows.push(...detailed.value.rows);
+        for (const [id, bytes] of detailed.value.byteBySession) byteBySession.set(id, bytes);
+        projectCount = detailed.value.projectCount;
+        worktreeCount = detailed.value.worktreeCount;
+        if (detailed.immutableFallback) {
+          storageReadable = false;
+          ctx.warnings.push("OpenCode 主索引库使用 WAL 回退只读快照，保留已读记录并停止旧 JSON 回退合并");
+        }
       } catch (error) {
         ctx.warnings.push(`OpenCode 数据库读取失败: ${String(error)}`);
       }
+    }
+
+    const storageDir = path.join(ctx.paths.opencodeHome, "storage", "session");
+    const knownIds = new Set(rows.map((row) => stringValue(row.id)).filter((id): id is string => Boolean(id)));
+    const storageFiles: string[] = [];
+    const storageRoots = [storageDir];
+    for (const root of storageReadable ? storageRoots : []) {
+      const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const target = path.join(root, entry.name);
+        if (entry.isFile() && entry.name.endsWith(".json")) storageFiles.push(target);
+        else if (entry.isDirectory()) {
+          const nested = await fs.promises.readdir(target, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+          for (const child of nested) {
+            if (child.isFile() && !child.isSymbolicLink() && child.name.endsWith(".json")) storageFiles.push(path.join(target, child.name));
+          }
+        }
+      }
+    }
+    for (const file of storageFiles) {
+      const id = path.basename(file, ".json");
+      if (knownIds.has(id)) continue;
+      const stat = await fs.promises.stat(file).catch(() => undefined);
+      if (!stat || stat.size > 256 * 1024) continue;
+      let payload: Record<string, unknown> = {};
+      try { payload = JSON.parse(await fs.promises.readFile(file, { encoding: "utf8" })) as Record<string, unknown>; } catch { /* retain id and bytes */ }
+      rows.push({ id, title: payload.title as SQLOutputValue, directory: payload.directory as SQLOutputValue, time_created: payload.time_created as SQLOutputValue, time_updated: payload.time_updated as SQLOutputValue });
+      knownIds.add(id);
+      byteBySession.set(id, stat.size);
     }
 
     ctx.providerStats?.set("opencode", {
@@ -196,13 +275,18 @@ export const opencodeAdapter: CliSessionAdapter = {
         stepCount: numberValue(row.step_count),
         tokensUsed: tokensUsed(row),
         archived: Boolean(archivedAt),
-        bytes: 0,
+        bytes: byteBySession.get(id) ?? 0,
         createdAt: normalizeTimestampToIso(row.time_created),
         updatedAt: normalizeTimestampToIso(row.time_updated),
         archivedAt,
         installed: Boolean(dbExists),
         protected: false,
         protectionReasons: [],
+        sourceClient: "OpenCode",
+        metadata: numberValue(row.time_busy) !== undefined &&
+          (numberValue(row.time_busy) ?? 0) > 0 &&
+          (!(numberValue(row.time_idle) ?? 0) || (numberValue(row.time_busy) ?? 0) > (numberValue(row.time_idle) ?? 0))
+          ? { busy: true } : undefined,
       } satisfies CliSession];
     });
   },

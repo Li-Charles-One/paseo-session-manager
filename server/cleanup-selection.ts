@@ -5,6 +5,7 @@ import {
   type CliSession,
   type PaseoAgent,
   type SessionInventorySnapshot,
+  isCleanableJunkCliCategory,
 } from "../shared/session-contracts";
 import { createProtectionEvaluator, type ProtectionEvaluator } from "./protection";
 import type { CleanupEngineDeps, CleanupPreview } from "./cleanup-engine";
@@ -306,9 +307,7 @@ export function makeSelection(
   });
   const archivedAgents = snapshot.paseoAgents.filter((agent) => Boolean(agent.archivedAt));
   const junk = snapshot.cliSessions.filter(
-    (session) =>
-      session.category === "empty_shell" ||
-      session.category === "title_helper",
+    (session) => isCleanableJunkCliCategory(session.category),
   );
   const ghostCount = snapshot.cliSessions.filter(
     (session) => session.category === "ghost_record",
@@ -368,7 +367,7 @@ export function makeSelection(
           const parentKey = session.parentCliSessionId
             ? cliKey({ provider: session.provider, id: session.parentCliSessionId })
             : undefined;
-          return !parentKey || !indexes.byKey.has(parentKey) || selected.cli.has(parentKey);
+          return parentKey ? selected.cli.has(parentKey) : session.sourceClient === "Paseo";
         },
       );
       let pendingIndex = 0;

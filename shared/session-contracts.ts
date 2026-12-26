@@ -18,6 +18,8 @@ export const CliSessionCategorySchema = z.enum([
   "standalone_cli",
   "auto_review",
   "ghost_record",
+  "paseo_orphan",
+  "orphan_files",
 ]);
 export type CliSessionCategory = z.infer<typeof CliSessionCategorySchema>;
 
@@ -45,6 +47,7 @@ const IsoDate = z.string();
 export const CliSessionSchema = z.object({
   id: z.string(),
   provider: CliProviderIdSchema,
+  sourceClient: z.string().optional(),
   title: z.string().optional(),
   category: CliSessionCategorySchema,
   subCategory: z.string().optional(),
@@ -150,6 +153,10 @@ export const SessionInventorySnapshotSchema = z.object({
     totalReclaimableBytes: z.number().nonnegative(),
     paseoDbBytes: z.number().nonnegative(),
     totalCliDiskBytes: z.number().nonnegative(),
+    paseoOrphanCount: z.number().int().default(0),
+    paseoOrphanBytes: z.number().nonnegative().default(0),
+    orphanFilesCount: z.number().int().default(0),
+    orphanFilesBytes: z.number().nonnegative().default(0),
   }),
   warnings: z.array(z.string()).default([]),
   installed: z
@@ -367,6 +374,8 @@ export function cliCategoryLabelZh(category: CliSessionCategory): string {
     standalone_cli: "独立 CLI 会话",
     auto_review: "自动审查会话",
     ghost_record: "缺失文件记录",
+    paseo_orphan: "Paseo 已删残留",
+    orphan_files: "无索引磁盘残留",
   }[category];
 }
 
@@ -381,10 +390,14 @@ export function protectionReasonLabelZh(reason: ProtectionReason): string {
   }[reason];
 }
 
-export function isJunkCliCategory(category: CliSessionCategory): boolean {
+export function isCleanableJunkCliCategory(category: CliSessionCategory): boolean {
   return (
     category === "empty_shell" ||
     category === "title_helper" ||
-    category === "ghost_record"
+    category === "orphan_files"
   );
+}
+
+export function isJunkCliCategory(category: CliSessionCategory): boolean {
+  return isCleanableJunkCliCategory(category);
 }

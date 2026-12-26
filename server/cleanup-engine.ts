@@ -749,6 +749,32 @@ async function runCliSessionActionUnlocked(
     }
 
     if (input.action === "archive" || input.action === "unarchive") {
+      if (
+        session.category === "orphan_files" ||
+        session.category === "ghost_record" ||
+        session.metadata?.diskOnly === true ||
+        session.metadata?.catalogOnly === true
+      ) {
+        return {
+          ok: false,
+          message: "磁盘孤儿或仅剩索引的会话不能归档或取消归档",
+          reclaimedBytes: 0,
+          error: "该会话没有可归档的标准 CLI 记录",
+        };
+      }
+      if (
+        input.action === "archive" &&
+        protection.reasons.some((reason) =>
+          reason === "current_caller_session" || reason === "running_cli_session",
+        )
+      ) {
+        return {
+          ok: false,
+          message: `已拒绝归档受保护 CLI 会话，原因是${protection.reasonText}`,
+          reclaimedBytes: 0,
+          error: protection.reasonText,
+        };
+      }
       if (input.provider !== "codex") {
         return {
           ok: false,
@@ -775,6 +801,14 @@ async function runCliSessionActionUnlocked(
       };
     }
 
+    if (session.category === "orphan_files" || session.metadata?.diskOnly === true) {
+      return {
+        ok: false,
+        message: "磁盘孤儿会话没有可压缩的 CLI 记录",
+        reclaimedBytes: 0,
+        error: "磁盘孤儿不支持压缩",
+      };
+    }
     if (input.provider !== "antigravity") {
       return {
         ok: false,
