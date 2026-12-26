@@ -504,7 +504,7 @@ function addAllFixtures(paths: FixturePaths): void {
 
 const absoluteProcessFixture = [
   "  PID PPID ELAPSED RSS COMMAND",
-  " 12 1 00:10 42 /Users/huajin/.local/bin/agy acp PASEO_AGENT_ID=\"process-agent\"",
+  " 12 1 00:10 42 /Users/demo/.local/bin/agy acp PASEO_AGENT_ID=\"process-agent\"",
   " 13 1 00:11 64 /opt/homebrew/bin/codex app-server -c shell_environment_policy.set.PASEO_AGENT_ID=\"process-agent\"",
   " 14 1 00:12 32 /opt/homebrew/bin/opencode serve",
 ].join("\n");
