@@ -9,7 +9,9 @@ import {
   filterSelectionKeys,
   oneClickCleanupPreset,
   resolveEffectiveCascade,
+  normalizeStorageSegments,
   uniqueProtectionLabels,
+  withAlpha,
 } from "../client/ui-logic";
 
 const root = path.resolve(process.cwd());
@@ -63,12 +65,47 @@ test("design mappings and byte formatting are stable", () => {
     ["title_helper", "自动命名助手"],
     ["ghost_record", "无文件残余"],
     ["standalone_cli", "独立命令行"],
+    ["paseo_orphan", "Paseo 已删残留"],
+    ["orphan_files", "无索引磁盘残留"],
   ]) {
     assert.equal(design.includes(`${key}: \"${label}\"`), true);
   }
+  assert.equal(design.includes("UI_SPACE ="), true);
+  assert.equal(design.includes("UI_RADIUS ="), true);
+  assert.equal(design.includes("TABULAR_NUMS"), true);
+  assert.equal(design.includes("withAlpha"), true);
+  assert.equal(design.includes("function SegmentedTabs"), true);
+  assert.equal(design.includes("function StorageBreakdownBar"), true);
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(1024 * 1024), "1.0 MB");
   assert.equal(formatBytes(Number.NaN), "0 B");
+});
+
+test("ui logic parses alpha colors and normalizes storage segments", () => {
+  assert.equal(withAlpha("#abc", 1), "rgba(170, 187, 204, 1)");
+  assert.equal(withAlpha("#abcd", 0.5), "rgba(170, 187, 204, 0.43333333333333335)");
+  assert.equal(withAlpha("#aabbcc", 0.25), "rgba(170, 187, 204, 0.25)");
+  assert.equal(withAlpha("#aabbcc80", 0.5), "rgba(170, 187, 204, 0.25098039215686274)");
+  assert.equal(withAlpha("rgb(1, 2, 3)", 0.5), "rgba(1, 2, 3, 0.5)");
+  assert.equal(withAlpha("rgba(1, 2, 3, 0.5)", 0.5), "rgba(1, 2, 3, 0.25)");
+  assert.equal(withAlpha("#fff", 0), "transparent");
+  assert.equal(withAlpha("#fff", Number.NaN), "transparent");
+  assert.equal(withAlpha("not-a-color", 0.25), "transparent");
+  assert.equal(withAlpha("not-a-color", 0.75), "not-a-color");
+
+  assert.deepEqual(normalizeStorageSegments([{ label: "empty", bytes: 0 }, { label: "negative", bytes: -1 }]), []);
+  assert.deepEqual(
+    normalizeStorageSegments([
+      { label: "zero", bytes: 0 },
+      { label: "tiny", bytes: Number.MIN_VALUE },
+      { label: "nan", bytes: Number.NaN },
+      { label: "valid", bytes: 4 },
+    ]),
+    [
+      { label: "tiny", bytes: Number.MIN_VALUE },
+      { label: "valid", bytes: 4 },
+    ],
+  );
 });
 
 test("client cleanup logic maps settings and protects selection state", () => {

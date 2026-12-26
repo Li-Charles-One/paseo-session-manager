@@ -2,19 +2,29 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import type {
-  CleanupPreset,
+  CleanupRequest,
   SessionInventorySnapshot,
 } from "../shared/session-contracts";
 import { cliProviderLabel, formatBytes } from "../shared/session-contracts";
-import { ActionButton, EmptyBanner, SectionCard, styles } from "./design";
+import {
+  ActionButton,
+  HairlineDivider,
+  ProgressBar,
+  SectionEyebrow,
+  StorageBreakdownBar,
+  SurfacePanel,
+  ToneBadge,
+  TABULAR_NUMS,
+  styles,
+} from "./design";
 import type { DesignTheme } from "./design";
 import { oneClickCleanupPreset } from "./ui-logic";
 
 interface OverviewTabProps extends Pick<PluginHostProps, "theme" | "layout"> {
   inventory: SessionInventorySnapshot;
   includeJunkInOneClick: boolean;
-  onCleanup(preset: CleanupPreset): void;
-  onOpenCli(provider: string): void;
+  onCleanupRequest(request: CleanupRequest): void;
+  onOpenCli(provider?: string): void;
 }
 
 export function OverviewTab({
@@ -22,201 +32,220 @@ export function OverviewTab({
   layout,
   inventory,
   includeJunkInOneClick,
-  onCleanup,
+  onCleanupRequest,
   onOpenCli,
 }: OverviewTabProps) {
   const summary = inventory.summary;
-  const cards = [
-    ...(includeJunkInOneClick
-      ? [{
-      preset: "archived_paseo" as const,
-      title: "清理全部已归档会话",
-      text: "清理已归档的 Paseo 历史和对应底层文件，正在使用的会话会保留。",
-      count: summary.archivedPaseoCount,
-      bytes: summary.cleanableArchivedBytes,
-      icon: "Archive",
-      tone: "warning" as const,
-      }]
-      : []),
-    {
-      preset: "cli_junk" as const,
-      title: "清理底层无用残留",
-      text: "清理空会话壳、自动命名助手和无文件残余，不影响正常历史对话。",
-      count: summary.cliJunkCount,
-      bytes: summary.cliJunkBytes,
-      icon: "Sparkles",
-      tone: "accent" as const,
-    },
-    {
-      preset: oneClickCleanupPreset(includeJunkInOneClick),
-      title: includeJunkInOneClick ? "一键全量大扫除" : "一键清理全部归档",
-      text: includeJunkInOneClick
-        ? "一起清理已归档会话和无用残留，自动避开活跃会话与独立命令行。"
-        : "只清理已归档的 Paseo 历史和对应底层文件，底层无用残留会保留。",
-      count: includeJunkInOneClick
-        ? summary.totalReclaimableCount
-        : summary.archivedPaseoCount,
-      bytes: includeJunkInOneClick
-        ? summary.totalReclaimableBytes
-        : summary.cleanableArchivedBytes,
-      icon: "Trash2",
-      tone: "danger" as const,
-    },
-  ];
+  const cleanableArchivedCount = inventory.paseoAgents.filter((agent) => Boolean(agent.archivedAt) && !agent.protected).length;
+  const heroCount = includeJunkInOneClick ? summary.totalReclaimableCount : cleanableArchivedCount;
+  const heroBytes = includeJunkInOneClick ? summary.totalReclaimableBytes : summary.cleanableArchivedBytes;
+  const orphanTargets = inventory.cliSessions
+    .filter((session) => session.category === "paseo_orphan" && !session.protected)
+    .map((session) => ({ provider: session.provider, sessionId: session.id }));
+  const providerBytes = inventory.providers.reduce((sum, provider) => sum + provider.totalBytes, 0);
+  const providerForStandalone = inventory.cliSessions.find((session) => session.category === "standalone_cli")?.provider;
+
   return (
-    <View style={{ gap: 12 }}>
-      <View
-        style={[
-          styles.metricGrid,
-          layout.compact ? { flexDirection: "column" } : null,
-        ]}
-      >
-        {cards.map((card) => (
-          <SectionCard
-            key={card.preset}
+    <View style={{ gap: layout.compact ? 16 : 20 }}>
+      <SurfacePanel theme={theme} padding={layout.compact ? 16 : 20}>
+        <View style={[layout.compact ? { gap: 16 } : styles.rowBetween, layout.compact ? null : { alignItems: "flex-start" }]}>
+          <View style={styles.flex}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600", letterSpacing: 0.2 }}>
+              {includeJunkInOneClick ? "可释放空间" : "可释放归档空间"}
+            </Text>
+            <Text style={[TABULAR_NUMS, { color: theme.colors.foreground, fontSize: theme.fontSize?.["3xl"] ?? 32, fontWeight: "700", letterSpacing: -0.8, marginTop: 4 }]}>
+              {formatBytes(heroBytes)}
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 6 }}>
+              已归档 {summary.archivedPaseoCount} 条 · 无用残留 {summary.cliJunkCount} 条 · 已锁定 {summary.activePaseoCount} 条
+            </Text>
+          </View>
+          {heroCount > 0 ? (
+            <ActionButton
+              theme={theme}
+              label={`一键清理（${heroCount} 条）`}
+              icon="Trash2"
+              variant="primary"
+              onPress={() => onCleanupRequest({ preset: oneClickCleanupPreset(includeJunkInOneClick), includeNativeSubagents: true, cascadeDeleteCli: true })}
+            />
+          ) : (
+            <ToneBadge
+              theme={theme}
+              tone={includeJunkInOneClick || summary.cliJunkCount === 0 ? "success" : "neutral"}
+              icon="CheckCircle2"
+            >
+              {includeJunkInOneClick || summary.cliJunkCount === 0 ? "空间整洁" : "归档已清空"}
+            </ToneBadge>
+          )}
+        </View>
+        <View style={{ marginTop: 20 }}>
+          <StorageBreakdownBar
             theme={theme}
-            title={card.title}
-            subtitle={card.text}
-            trailing={
-              <Icon
-                name={card.icon}
-                size={20}
-                color={
-                  theme.colors[
-                    card.tone === "danger"
-                      ? "statusDanger"
-                      : card.tone === "warning"
-                        ? "statusWarning"
-                        : "accent"
-                  ]
-                }
-              />
-            }
-          >
-            <View style={styles.rowBetween}>
-              <Text
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: theme.fontSize?.lg ?? 16,
-                  fontWeight: "700",
-                }}
-              >
-                {card.count} 条 · {formatBytes(card.bytes)}
-              </Text>
-              <ActionButton
+            segments={[
+              { label: "已归档历史", bytes: summary.cleanableArchivedBytes, tone: "warning" },
+              { label: "无用残留", bytes: summary.cliJunkBytes, tone: "accent" },
+              { label: "独立会话", bytes: summary.standaloneCliBytes, tone: "success" },
+            ]}
+          />
+        </View>
+      </SurfacePanel>
+
+      <View>
+        <SectionEyebrow theme={theme} title="按类型清理" />
+        <SurfacePanel theme={theme}>
+          <CleanupRow
+            theme={theme}
+            title="已归档历史"
+            subtitle="Paseo 已归档及对应底层文件"
+            count={cleanableArchivedCount}
+            bytes={summary.cleanableArchivedBytes}
+            actionLabel={cleanableArchivedCount > 0 ? "清理" : "已清空"}
+            disabled={cleanableArchivedCount === 0}
+            onPress={() => onCleanupRequest({ preset: "archived_paseo", includeNativeSubagents: true, cascadeDeleteCli: true })}
+            compact={layout.compact}
+          />
+          <HairlineDivider theme={theme} />
+          <CleanupRow
+            theme={theme}
+            title="底层无用残留"
+            subtitle="空会话壳、命名助手与无索引磁盘目录"
+            count={summary.cliJunkCount}
+            bytes={summary.cliJunkBytes}
+            actionLabel={summary.cliJunkCount > 0 ? "清理" : "已清空"}
+            disabled={summary.cliJunkCount === 0}
+            onPress={() => onCleanupRequest({ preset: "cli_junk", includeNativeSubagents: true, cascadeDeleteCli: true })}
+            compact={layout.compact}
+          />
+          {summary.paseoOrphanCount > 0 ? (
+            <>
+              <HairlineDivider theme={theme} />
+              <CleanupRow
                 theme={theme}
-                label="开始清理"
-                tone={card.tone === "danger" ? "danger" : "accent"}
-                onPress={() => onCleanup(card.preset)}
+                title="Paseo 已删残留"
+                subtitle="Paseo 已删除但底层 CLI 仍在（需单独确认）"
+                count={summary.paseoOrphanCount}
+                bytes={summary.paseoOrphanBytes}
+                actionLabel="清理"
+                disabled={orphanTargets.length === 0}
+                onPress={() => onCleanupRequest({ preset: "custom", includeNativeSubagents: false, cascadeDeleteCli: true, cliTargets: orphanTargets })}
+                compact={layout.compact}
               />
-            </View>
-          </SectionCard>
-        ))}
+            </>
+          ) : null}
+          {summary.standaloneCliCount > 0 ? (
+            <>
+              <HairlineDivider theme={theme} />
+              <View style={{ alignItems: layout.compact ? "stretch" : "center", flexDirection: layout.compact ? "column" : "row", gap: 12, padding: 16 }}>
+                <View style={styles.flex}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>其他客户端会话</Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 3 }}>桌面端 / IDE / 独立 CLI · 自动避开</Text>
+                </View>
+                <View style={layout.compact ? styles.rowBetween : styles.row}>
+                  <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{summary.standaloneCliCount} 条 · {formatBytes(summary.standaloneCliBytes)}</Text>
+                  <ActionButton theme={theme} label="查看" trailingIcon="ChevronRight" variant="ghost" size="sm" onPress={() => onOpenCli(providerForStandalone)} />
+                </View>
+              </View>
+            </>
+          ) : null}
+        </SurfacePanel>
       </View>
-      <SectionCard
-        theme={theme}
-        title="各 CLI 磁盘占用总览"
-        subtitle="点击某一项查看对应的底层会话。"
-      >
-        {inventory.providers.length === 0 ? (
-          <EmptyBanner theme={theme}>还没有扫描到 CLI 会话</EmptyBanner>
-        ) : (
-          inventory.providers.map((provider) => {
-            const share =
-              summaryTotalBytes(inventory.providers) === 0
-                ? 0
-                : Math.round(
-                    (provider.totalBytes /
-                      summaryTotalBytes(inventory.providers)) *
-                      100,
-                  );
+
+      <View>
+        <SectionEyebrow theme={theme} title="各 CLI 空间占用" />
+        <SurfacePanel theme={theme}>
+          {inventory.providers.length === 0 ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, padding: 16 }}>还没有扫描到 CLI 会话</Text>
+          ) : inventory.providers.map((provider, index) => {
+            const share = providerBytes === 0 ? 0 : (provider.totalBytes / providerBytes) * 100;
             return (
-              <Pressable
-                key={provider.provider}
-                accessibilityRole="button"
-                onPress={() => onOpenCli(provider.provider)}
-                style={{ paddingVertical: 8, gap: 6 }}
-              >
-                <View style={styles.rowBetween}>
-                  <View style={styles.row}>
-                    <ProviderIcon
-                      provider={provider.provider}
-                      size={20}
-                      color={theme.colors.foreground}
-                    />
-                    <View>
-                      <Text
-                        style={{
-                          color: theme.colors.foreground,
-                          fontSize: theme.fontSize?.base ?? 14,
-                          fontWeight: "600",
-                        }}
-                      >
-                        {cliProviderLabel(provider.provider)}
-                      </Text>
-                      <Text
-                        style={{
-                          color: theme.colors.foregroundMuted,
-                          fontSize: theme.fontSize?.sm ?? 12,
-                        }}
-                      >
-                        {provider.installed
-                          ? `${provider.activeCount} 个运行中 · ${provider.cleanableCount} 个可清理`
-                          : "未安装"}
-                      </Text>
+              <View key={provider.provider}>
+                {index > 0 ? <HairlineDivider theme={theme} /> : null}
+                <Pressable accessibilityRole="button" onPress={() => onOpenCli(provider.provider)} style={{ gap: 8, padding: 16 }}>
+                  <View style={styles.rowBetween}>
+                    <View style={[styles.row, styles.flex]}>
+                      <ProviderIcon provider={provider.provider} size={20} color={theme.colors.foreground} />
+                      <View style={styles.flex}>
+                        <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>{cliProviderLabel(provider.provider)}</Text>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 2 }}>{provider.installed ? `${provider.activeCount} 运行中 · ${provider.cleanableCount} 可清理` : "未安装"}</Text>
+                      </View>
+                    </View>
+                    <View style={styles.row}>
+                      <Text style={[TABULAR_NUMS, { color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12 }]}>{formatBytes(provider.totalBytes)}</Text>
+                      <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
                     </View>
                   </View>
-                  <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14 }}>
-                    {formatBytes(provider.totalBytes)}
-                  </Text>
-                </View>
-                <View
-                  style={{
-                    height: 6,
-                    borderRadius: 3,
-                    overflow: "hidden",
-                    backgroundColor: theme.colors.surface2,
-                  }}
-                >
-                  <View
-                    style={{
-                      width: `${share}%`,
-                      height: 6,
-                      backgroundColor: theme.colors.accent,
-                    }}
-                  />
-                </View>
-              </Pressable>
+                  <ProgressBar theme={theme} share={share} />
+                </Pressable>
+              </View>
             );
-          })
-        )}
-      </SectionCard>
+          })}
+        </SurfacePanel>
+      </View>
+
       {inventory.runningProcesses.length > 0 ? (
-        <SectionCard
-          theme={theme}
-          title={`当前运行中的 CLI 进程（${inventory.runningProcesses.length} 个）`}
-          subtitle="这里只显示状态，不提供删除操作。"
-        >
-          <View style={{ gap: 8 }}>
-            {inventory.runningProcesses.map((process) => (
-              <View key={process.pid} style={styles.rowBetween}>
-                <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14 }}>
-                  {process.command}
-                </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 }}>
-                  {formatBytes(process.rssBytes)} · {process.elapsed}
-                </Text>
+        <View>
+          <SectionEyebrow theme={theme} title="运行中进程 · 已自动锁定" />
+          <SurfacePanel theme={theme}>
+            {inventory.runningProcesses.map((process, index) => (
+              <View key={process.pid}>
+                {index > 0 ? <HairlineDivider theme={theme} /> : null}
+                {layout.compact ? (
+                  <View style={{ gap: 4, padding: 12 }}>
+                    <View style={styles.rowBetween}>
+                      <ToneBadge theme={theme} tone="success">{cliProviderLabel(process.provider)}</ToneBadge>
+                      <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, flexShrink: 0, fontSize: theme.fontSize?.sm ?? 12 }]}>{formatBytes(process.rssBytes)} · {process.elapsed}</Text>
+                    </View>
+                    <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12 }}>{process.command}</Text>
+                  </View>
+                ) : (
+                  <View style={[styles.rowBetween, { padding: 12 }]}>
+                    <View style={[styles.row, styles.flex]}>
+                      <ToneBadge theme={theme} tone="success">{cliProviderLabel(process.provider)}</ToneBadge>
+                      <Text numberOfLines={1} style={[styles.flex, { color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12 }]}>{process.command}</Text>
+                    </View>
+                    <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, flexShrink: 0, fontSize: theme.fontSize?.sm ?? 12 }]}>{formatBytes(process.rssBytes)} · {process.elapsed}</Text>
+                  </View>
+                )}
               </View>
             ))}
-          </View>
-        </SectionCard>
+          </SurfacePanel>
+        </View>
       ) : null}
     </View>
   );
 }
 
-function summaryTotalBytes(
-  providers: SessionInventorySnapshot["providers"],
-): number {
-  return providers.reduce((total, provider) => total + provider.totalBytes, 0);
+function CleanupRow({
+  theme,
+  title,
+  subtitle,
+  count,
+  bytes,
+  actionLabel,
+  disabled,
+  onPress,
+  compact,
+}: {
+  theme: DesignTheme;
+  title: string;
+  subtitle: string;
+  count: number;
+  bytes: number;
+  actionLabel: string;
+  disabled: boolean;
+  onPress(): void;
+  compact?: boolean;
+}) {
+  return (
+    <View style={{ alignItems: compact ? "stretch" : "center", flexDirection: compact ? "column" : "row", gap: 12, padding: 16 }}>
+      <View style={styles.flex}>
+        <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>{title}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 3 }}>{subtitle}</Text>
+      </View>
+      <View style={compact ? styles.rowBetween : styles.row}>
+        <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{count} 条 · {formatBytes(bytes)}</Text>
+        <ActionButton theme={theme} label={actionLabel} variant="tinted" tone="accent" size="sm" disabled={disabled} onPress={onPress} />
+      </View>
+    </View>
+  );
 }

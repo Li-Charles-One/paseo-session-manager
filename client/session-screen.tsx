@@ -1,39 +1,33 @@
 import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useRpc,
   useSettings,
   type PluginScreenProps,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
+import { ActionButton, SectionCard, SegmentedTabs, ToneBadge, styles, withAlpha } from "./design";
+import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  formatRelativeTimeZh,
   scanSessionsRpc,
   sessionManagerSettings,
-  formatBytes,
   type CleanupRequest,
   type CliProviderId,
 } from "../shared/session-contracts";
-import { ActionButton, MetricCard, SectionCard, styles } from "./design";
-import { CleanupModal, presetRequest } from "./cleanup-modal";
+import { CleanupModal } from "./cleanup-modal";
 import { OverviewTab } from "./overview-tab";
 import { PaseoTab } from "./paseo-tab";
 import { CliTab } from "./cli-tab";
 
-export function SessionManagerScreen({
-  theme,
-  layout,
-  host,
-  navigation,
-}: PluginScreenProps) {
+export function SessionManagerScreen({ theme, layout, host, navigation }: PluginScreenProps) {
   const scan = useRpc(scanSessionsRpc);
   const queryClient = useQueryClient();
+  const toast = useToast();
   const settings = useSettings(sessionManagerSettings);
   const [tab, setTab] = useState<"overview" | "paseo" | "cli">("overview");
   const [cliProvider, setCliProvider] = useState<CliProviderId | undefined>();
-  const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(
-    null,
-  );
+  const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(null);
   const [selectionResetToken, setSelectionResetToken] = useState(0);
   const inventoryQuery = useQuery({
     queryKey: ["session-manager", "inventory", host.id],
@@ -42,219 +36,106 @@ export function SessionManagerScreen({
     refetchInterval: false,
   });
   const refresh = () => {
+    if (inventoryQuery.isFetching) return;
     void queryClient.fetchQuery({
       queryKey: ["session-manager", "inventory", host.id],
       queryFn: () => scan({ forceRefresh: true }),
       staleTime: 0,
-    });
+    }).catch((err) => toast.error(err instanceof Error ? err.message : "刷新失败，请稍后重试"));
   };
   const inventory = inventoryQuery.data;
-  if (inventoryQuery.isLoading)
-    return (
-      <View style={[styles.page, { backgroundColor: theme.colors.surface0 }]}>
-        <Loading />
-      </View>
-    );
-  if (inventoryQuery.isError || !inventory)
+  if (!inventory) {
+    if (!inventoryQuery.isError) {
+      return <View style={[styles.page, { backgroundColor: theme.colors.surface0 }]}><Loading /></View>;
+    }
     return (
       <View style={[styles.page, { backgroundColor: theme.colors.surface0 }]}>
         <SectionCard theme={theme} title="暂时读不到会话">
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 }}>
-            扫描没有完成，可以稍后重试。原有数据不会被改动。
-          </Text>
-          <ActionButton theme={theme} label="重新扫描" onPress={refresh} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 }}>扫描没有完成，可以稍后重试。原有数据不会被改动。</Text>
+          <ActionButton theme={theme} label={inventoryQuery.isFetching ? "正在重新扫描…" : "重新扫描"} variant="tinted" disabled={inventoryQuery.isFetching} onPress={refresh} />
         </SectionCard>
       </View>
     );
-  const values =
-    settings.status === "ready"
-      ? settings.values
-      : {
-          cascadeDeleteCli: true,
-          showSidebarBadge: true,
-          includeJunkInOneClick: true,
-        };
+  }
+  const values = settings.status === "ready" ? settings.values : { cascadeDeleteCli: true, showSidebarBadge: true, includeJunkInOneClick: true };
+  const openCli = (provider?: string) => {
+    setCliProvider(provider as CliProviderId | undefined);
+    setTab("cli");
+  };
   return (
-    <View
-      style={[
-        styles.page,
-        layout.compact ? styles.compactPage : null,
-        { backgroundColor: theme.colors.surface0 },
-      ]}
-    >
-      <View style={styles.rowBetween}>
-        <View style={styles.flex}>
-          <Text
-            style={{
-              color: theme.colors.foreground,
-              fontSize: theme.fontSize?.["2xl"] ?? 24,
-              fontWeight: "800",
-            }}
-          >
-            会话清理与管理
-          </Text>
-          <Text
-            style={{
-              color: theme.colors.foregroundMuted,
-              fontSize: theme.fontSize?.sm ?? 12,
-              marginTop: 4,
-            }}
-          >
-            最近扫描 {new Date(inventory.generatedAt).toLocaleString("zh-CN")}
-          </Text>
-        </View>
-        <ActionButton
-          theme={theme}
-          label="刷新"
-          icon="RefreshCw"
-          onPress={refresh}
-        />
-      </View>
-      <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{ paddingTop: 12, paddingBottom: 24 }}
-      >
-        <View
-          style={[
-            styles.metricGrid,
-            layout.compact
-              ? { flexDirection: "column" }
-              : null,
-          ]}
-        >
-          <MetricCard
-            theme={theme}
-            label="正在使用 · 已上锁"
-            value={`${inventory.summary.activePaseoCount} 条`}
-            detail="运行中的会话永远保留"
-            tone="success"
-            icon="Lock"
-            compact={layout.compact}
-          />
-          <MetricCard
-            theme={theme}
-            label="已归档 · 可清理"
-            value={`${inventory.summary.archivedPaseoCount} 条`}
-            detail={formatBytes(inventory.summary.cleanableArchivedBytes)}
-            tone="warning"
-            icon="Archive"
-            compact={layout.compact}
-          />
-          <MetricCard
-            theme={theme}
-            label="底层无用残留"
-            value={`${inventory.summary.cliJunkCount} 条`}
-            detail={formatBytes(inventory.summary.cliJunkBytes)}
-            tone="accent"
-            icon="Sparkles"
-            compact={layout.compact}
-          />
-          <ActionButton
-            theme={theme}
-            label="一键清理全部归档"
-            icon="Trash2"
-            onPress={() =>
-              setCleanupRequest(
-                presetRequest("archived_paseo", values.cascadeDeleteCli),
-              )
-            }
-          />
-        </View>
-        {inventory.warnings.length > 0 ? (
-          <SectionCard
-            theme={theme}
-            title="扫描提示"
-            subtitle="以下信息可能不完整，但不会影响安全保护。"
-          >
-            <View style={{ gap: 4 }}>
-              {inventory.warnings.map((warning) => (
-                <Text key={warning} style={{ color: theme.colors.statusWarning, fontSize: theme.fontSize?.base ?? 14 }}>
-                  • {warning}
-                </Text>
-              ))}
+    <View style={{ backgroundColor: theme.colors.surface0, flex: 1 }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 24 }}>
+        <View style={{ alignSelf: "center", maxWidth: 960, paddingHorizontal: layout.compact ? 14 : 24, paddingTop: layout.compact ? 16 : 24, width: "100%" }}>
+          <View style={[styles.rowBetween, layout.compact ? { alignItems: "flex-start" } : null]}>
+            <View style={styles.flex}>
+              <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.["2xl"] ?? 22, fontWeight: "700", letterSpacing: -0.4 }}>会话清理</Text>
+              <View style={[styles.row, { flexWrap: "wrap", marginTop: 6 }]}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{formatRelativeTimeZh(inventory.generatedAt)}</Text>
+                <ToneBadge theme={theme} tone="success" icon="Lock">运行中已锁定 · {inventory.summary.activePaseoCount} 条</ToneBadge>
+              </View>
             </View>
-          </SectionCard>
-        ) : null}
-        <View
-          style={[
-            styles.row,
-            { borderBottomWidth: 1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          {[
-            ["overview", "一键清理"],
-            ["paseo", "Paseo 会话"],
-            ["cli", "底层 CLI 会话"],
-          ].map(([id, label]) => (
-            <Pressable
-              key={id}
-              accessibilityRole="tab"
-              onPress={() => setTab(id as typeof tab)}
-              style={{
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                borderBottomWidth: tab === id ? 2 : 0,
-                borderBottomColor: theme.colors.accent,
-              }}
-            >
-              <Text
-                style={{
-                  color:
-                    tab === id
-                      ? theme.colors.accent
-                      : theme.colors.foregroundMuted,
-                  fontWeight: tab === id ? "700" : "400",
-                  fontSize: theme.fontSize?.base ?? 14,
-                }}
-              >
-                {label}
-              </Text>
-            </Pressable>
-          ))}
+            <ActionButton theme={theme} label={inventoryQuery.isFetching ? "刷新中…" : "刷新"} icon="RefreshCw" variant="ghost" disabled={inventoryQuery.isFetching} onPress={refresh} />
+          </View>
+          <View style={{ marginTop: 16 }}>
+            <SegmentedTabs
+              theme={theme}
+              compact={layout.compact}
+              value={tab}
+              onChange={(value) => setTab(value as typeof tab)}
+              items={[
+                { id: "overview", label: "概览" },
+                { id: "paseo", label: "Paseo 会话", count: inventory.paseoAgents.length },
+                { id: "cli", label: "底层 CLI", count: inventory.cliSessions.length },
+              ]}
+            />
+          </View>
+          {inventory.warnings.length > 0 ? (
+            <View style={{ backgroundColor: withAlpha(theme.colors.statusWarning, 0.1), borderColor: withAlpha(theme.colors.statusWarning, 0.25), borderRadius: 10, borderWidth: 1, marginTop: 12, padding: 10 }}>
+              <View style={styles.row}>
+                <Icon name="AlertTriangle" size={15} color={theme.colors.statusWarning} />
+                <Text style={{ color: theme.colors.statusWarning, flex: 1, fontSize: theme.fontSize?.sm ?? 12 }}>{inventory.warnings.join(" · ")}</Text>
+              </View>
+            </View>
+          ) : null}
+          <View style={{ marginTop: 16 }}>
+            {tab === "overview" ? (
+              <OverviewTab
+                theme={theme}
+                layout={layout}
+                inventory={inventory}
+                includeJunkInOneClick={values.includeJunkInOneClick}
+                onCleanupRequest={(request) => setCleanupRequest({ ...request, cascadeDeleteCli: values.cascadeDeleteCli })}
+                onOpenCli={openCli}
+              />
+            ) : tab === "paseo" ? (
+              <PaseoTab
+                theme={theme}
+                layout={layout}
+                navigation={navigation}
+                inventory={inventory}
+                hostId={host.id}
+                defaultCascadeDeleteCli={values.cascadeDeleteCli}
+                selectionResetToken={selectionResetToken}
+                onCleanup={setCleanupRequest}
+              />
+            ) : (
+              <CliTab
+                theme={theme}
+                layout={layout}
+                inventory={inventory}
+                hostId={host.id}
+                selectionResetToken={selectionResetToken}
+                onCleanup={setCleanupRequest}
+                initialProvider={cliProvider}
+              />
+            )}
+          </View>
         </View>
-        {tab === "overview" ? (
-          <OverviewTab
-            theme={theme}
-            layout={layout}
-            inventory={inventory}
-            includeJunkInOneClick={values.includeJunkInOneClick}
-            onCleanup={(preset) =>
-              setCleanupRequest(presetRequest(preset, values.cascadeDeleteCli))
-            }
-            onOpenCli={(provider) => {
-              setCliProvider(provider as CliProviderId);
-              setTab("cli");
-            }}
-          />
-        ) : tab === "paseo" ? (
-          <PaseoTab
-            theme={theme}
-            layout={layout}
-            navigation={navigation}
-            inventory={inventory}
-            hostId={host.id}
-            defaultCascadeDeleteCli={values.cascadeDeleteCli}
-            selectionResetToken={selectionResetToken}
-            onCleanup={setCleanupRequest}
-          />
-        ) : (
-          <CliTab
-            theme={theme}
-            layout={layout}
-            inventory={inventory}
-            hostId={host.id}
-            selectionResetToken={selectionResetToken}
-            onCleanup={setCleanupRequest}
-            initialProvider={cliProvider}
-          />
-        )}
       </ScrollView>
       {cleanupRequest ? (
         <CleanupModal
           open={true}
-          onOpenChange={(open) => {
-            if (!open) setCleanupRequest(null);
-          }}
+          onOpenChange={(open) => { if (!open) setCleanupRequest(null); }}
           onCompleted={() => setSelectionResetToken((value) => value + 1)}
           theme={theme}
           hostId={host.id}

@@ -28,8 +28,9 @@ export function SessionSidebarEntry({
   const badge =
     showBadge && summary && summary.totalReclaimableCount > 0 ? (
       <ToneBadge theme={theme} tone="warning">
-        {summary.totalReclaimableCount} ·{" "}
-        {formatBytes(summary.totalReclaimableBytes)}
+        {summary.totalReclaimableCount > 99
+          ? formatBytes(summary.totalReclaimableBytes)
+          : `${summary.totalReclaimableCount} · ${formatBytes(summary.totalReclaimableBytes)}`}
       </ToneBadge>
     ) : undefined;
   return (
