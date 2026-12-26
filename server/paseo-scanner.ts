@@ -2,9 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import {
-  hasColumn,
-  readProjectedRows,
-  readRowsIfTable,
+  getTableColumns,
+  hasTable,
+  readRows,
   sqliteFileBytes,
   withSqliteReadOnly,
 } from "./sqlite-ro";
@@ -78,6 +78,11 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function numberValue(value: unknown): number {
+  const numeric = typeof value === "bigint" ? Number(value) : value;
+  return typeof numeric === "number" && Number.isFinite(numeric) ? numeric : 0;
+}
+
 function readField(record: JsonRecord, ...names: string[]): unknown {
   for (const name of names) {
     if (record[name] !== undefined && record[name] !== null) {
@@ -87,11 +92,13 @@ function readField(record: JsonRecord, ...names: string[]): unknown {
   return undefined;
 }
 
-function readJson(file: string): Promise<unknown> {
-  return fs.promises
-    .readFile(file, "utf8")
-    .then((contents) => JSON.parse(contents) as unknown)
-    .catch(() => undefined);
+async function readJson(file: string): Promise<{ value: unknown; bytes: number } | undefined> {
+  try {
+    const buffer = await fs.promises.readFile(file);
+    return { value: JSON.parse(buffer.toString("utf8")) as unknown, bytes: buffer.byteLength };
+  } catch {
+    return undefined;
+  }
 }
 
 async function walkJson(dir: string, output: string[] = []): Promise<string[]> {
@@ -185,10 +192,10 @@ async function loadWorkspaceContext(
     readJson(path.join(paseoHome, "projects", "projects.json")),
     readJson(path.join(paseoHome, "projects", "workspaces.v2.json")),
   ]);
-  const workspaces = collectRecords(workspacesJson)
+  const workspaces = collectRecords(workspacesJson?.value)
     .map(contextFromRecord)
     .filter((value): value is WorkspaceContext => Boolean(value));
-  const projects = collectRecords(projectsJson)
+  const projects = collectRecords(projectsJson?.value)
     .map(projectFromRecord)
     .filter((value): value is ProjectContext => Boolean(value));
   return { workspaces, projects };
@@ -299,12 +306,9 @@ export async function scanPaseoCore(
   const projectContext = contextIndexes(contexts.projects);
   const agentDir = path.join(paths.paseoHome, "agents");
   const agentFiles = await walkJson(agentDir);
-  const scannedAgents = await mapWithConcurrency(agentFiles, 16, async (file) => {
-    const [rawValue, stat] = await Promise.all([
-      readJson(file),
-      fs.promises.stat(file).catch(() => undefined),
-    ]);
-    const raw = asRecord(rawValue);
+  const scannedAgents = await mapWithConcurrency(agentFiles, 32, async (file) => {
+    const loaded = await readJson(file);
+    const raw = asRecord(loaded?.value);
     if (!raw || typeof raw.id !== "string") {
       return { file, agent: undefined };
     }
@@ -344,7 +348,7 @@ export async function scanPaseoCore(
         children: [],
         protected: false,
         protectionReasons: [],
-        bytes: stat?.size ?? 0,
+        bytes: loaded?.bytes ?? 0,
       } satisfies PaseoAgent,
     };
   });
@@ -357,45 +361,40 @@ export async function scanPaseoCore(
   }
 
   const dbFile = path.join(paths.paseoHome, "paseo.db");
-  const dbBytes = await sqliteFileBytes(dbFile);
+  const [dbBytes, dbStat] = await Promise.all([
+    sqliteFileBytes(dbFile),
+    fs.promises.stat(dbFile).catch(() => undefined),
+  ]);
   const waitingByAgent = new Map<string, number>();
   const nativeByAgent = new Map<string, number>();
-  if (await fs.promises.stat(dbFile).catch(() => undefined)) {
+  if (dbStat) {
     try {
       await withSqliteReadOnly(dbFile, (db) => {
-        if (
-          hasColumn(db, "timeline_scopes", "agent_id") &&
-          hasColumn(db, "timeline_scopes", "subagent_id")
-        ) {
-          const timelineRows = readProjectedRows<PaseoDbRow>(
-            db,
-            "timeline_scopes",
-            ["agent_id", "subagent_id"],
-            "subagent_id IS NOT NULL",
-          );
+        const timelineColumns = hasTable(db, "timeline_scopes")
+          ? getTableColumns(db, "timeline_scopes")
+          : undefined;
+        if (timelineColumns?.has("agent_id") && timelineColumns.has("subagent_id")) {
+          const timelineRows = readRows<PaseoDbRow>(db, `SELECT "agent_id" AS "agent_id", COUNT(*) AS "count" FROM "timeline_scopes" WHERE "subagent_id" IS NOT NULL AND typeof("agent_id") = 'text' AND "agent_id" != '' GROUP BY "agent_id"`);
           for (const row of timelineRows) {
             const agentId = asString(row.agent_id);
             if (agentId) {
-              nativeByAgent.set(agentId, (nativeByAgent.get(agentId) ?? 0) + 1);
+              nativeByAgent.set(agentId, numberValue(row.count));
             }
           }
         }
 
-        const subscriptionRows = readRowsIfTable<SubscriptionRow>(
-          db,
-          "agent_subscriptions",
-          "SELECT * FROM agent_subscriptions",
-        );
-        for (const row of subscriptionRows) {
-          const subscriber = asString(
-            readField(row, "subscriber_agent_id", "subscriberAgentId", "agent_id"),
-          );
-          const target = asString(
-            readField(row, "target_agent_id", "targetAgentId", "waiting_on_agent_id"),
-          );
-          const agentId = subscriber ?? target;
-          if (agentId) {
-            waitingByAgent.set(agentId, (waitingByAgent.get(agentId) ?? 0) + 1);
+        if (hasTable(db, "agent_subscriptions")) {
+          const columns = getTableColumns(db, "agent_subscriptions");
+          const candidates = ["subscriber_agent_id", "subscriberAgentId", "agent_id", "target_agent_id", "targetAgentId", "waiting_on_agent_id"].filter((column) => columns.has(column));
+          if (candidates.length > 0) {
+            const expression = candidates.length === 1
+              ? `CASE WHEN typeof("${candidates[0]}") = 'text' AND "${candidates[0]}" != '' THEN "${candidates[0]}" END`
+              : `COALESCE(${candidates.map((column) => `CASE WHEN typeof("${column}") = 'text' AND "${column}" != '' THEN "${column}" END`).join(", ")})`;
+            const rows = readRows<SubscriptionRow>(db, `SELECT ${expression} AS "agent_id", COUNT(*) AS "count" FROM "agent_subscriptions" GROUP BY 1`);
+            for (const row of rows) {
+              const agentId = asString(row.agent_id);
+              if (agentId) waitingByAgent.set(agentId, numberValue(row.count));
+            }
           }
         }
       });

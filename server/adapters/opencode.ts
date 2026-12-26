@@ -15,6 +15,7 @@ import {
   invokeCommand,
   resolveBinary,
 } from "../cli-runner";
+import { mapWithConcurrency } from "../concurrency";
 
 interface OpenCodeRow extends Record<string, SQLOutputValue> {}
 
@@ -76,6 +77,7 @@ async function deleteOpenCodeSessions(
     ]),
   );
   const depthMemo = new Map<string, number>();
+  const binary = resolveBinary("opencode", runtime.env);
   const depth = (id: string, visiting = new Set<string>()): number => {
     if (depthMemo.has(id)) {
       return depthMemo.get(id) ?? 0;
@@ -97,7 +99,7 @@ async function deleteOpenCodeSessions(
     try {
       await invokeCommand(
         runtimeCommandRunner(runtime),
-        resolveBinary("opencode", runtime.env),
+        binary,
         ["session", "delete", id],
         { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
       );
@@ -232,16 +234,20 @@ export const opencodeAdapter: CliSessionAdapter = {
         }
       }
     }
-    for (const file of storageFiles) {
+    const storageRows = await mapWithConcurrency(storageFiles, 16, async (file) => {
       const id = path.basename(file, ".json");
-      if (knownIds.has(id)) continue;
+      if (knownIds.has(id)) return undefined;
       const stat = await fs.promises.stat(file).catch(() => undefined);
-      if (!stat || stat.size > 256 * 1024) continue;
+      if (!stat || stat.size > 256 * 1024) return undefined;
       let payload: Record<string, unknown> = {};
       try { payload = JSON.parse(await fs.promises.readFile(file, { encoding: "utf8" })) as Record<string, unknown>; } catch { /* retain id and bytes */ }
-      rows.push({ id, title: payload.title as SQLOutputValue, directory: payload.directory as SQLOutputValue, time_created: payload.time_created as SQLOutputValue, time_updated: payload.time_updated as SQLOutputValue });
-      knownIds.add(id);
-      byteBySession.set(id, stat.size);
+      return { id, row: { id, title: payload.title as SQLOutputValue, directory: payload.directory as SQLOutputValue, time_created: payload.time_created as SQLOutputValue, time_updated: payload.time_updated as SQLOutputValue }, size: stat.size };
+    });
+    for (const item of storageRows) {
+      if (!item || knownIds.has(item.id)) continue;
+      rows.push(item.row);
+      knownIds.add(item.id);
+      byteBySession.set(item.id, item.size);
     }
 
     ctx.providerStats?.set("opencode", {

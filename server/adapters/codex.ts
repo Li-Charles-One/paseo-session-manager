@@ -12,6 +12,7 @@ import {
 import { mapWithConcurrency } from "../concurrency";
 import {
   hasTableWithColumns,
+  readRows,
   readProjectedRows,
   sqliteFileBytes,
   withSqliteReadOnlyDetailed,
@@ -41,10 +42,12 @@ function numberValue(value: unknown): number | undefined {
 function booleanValue(value: unknown): boolean {
   return value === true || value === 1 || value === "1";
 }
-function parseSource(value: unknown): Record<string, unknown> | undefined {
+export function parseSource(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== "string") return undefined;
+  const trimmed = value.trimStart();
+  if (!trimmed.startsWith("{")) return undefined;
   try {
-    const parsed = JSON.parse(value) as unknown;
+    const parsed = JSON.parse(trimmed) as unknown;
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? parsed as Record<string, unknown>
       : undefined;
@@ -146,22 +149,17 @@ async function jsonlHeader(file: string): Promise<Record<string, unknown>> {
 }
 interface DiskJsonl { id: string; file: string; archived: boolean; bytes: number; header: Record<string, unknown>; }
 async function discoverDiskJsonl(codexHome: string, stateIds: Set<string>): Promise<DiskJsonl[]> {
-  const output: DiskJsonl[] = [];
-  for (const [directory, archived] of [["sessions", false], ["archived_sessions", true]] as const) {
-    for (const file of await walkJsonlFiles(path.join(codexHome, directory))) {
-      const id = uuidFromJsonl(file);
-      if (!id) continue;
-      const stat = await fs.promises.stat(file).catch(() => undefined);
-      if (stat) output.push({
-        id,
-        file,
-        archived,
-        bytes: stat.size,
-        header: stateIds.has(id.toLowerCase()) ? {} : await jsonlHeader(file),
-      });
-    }
-  }
-  return output;
+  const files = (await Promise.all([
+    walkJsonlFiles(path.join(codexHome, "sessions")).then((items) => items.map((file) => [file, false] as const)),
+    walkJsonlFiles(path.join(codexHome, "archived_sessions")).then((items) => items.map((file) => [file, true] as const)),
+  ])).flat();
+  return mapWithConcurrency(files, 24, async ([file, archived]) => {
+    const id = uuidFromJsonl(file);
+    if (!id) return undefined;
+    const stat = await fs.promises.stat(file).catch(() => undefined);
+    if (!stat) return undefined;
+    return { id, file, archived, bytes: stat.size, header: stateIds.has(id.toLowerCase()) ? {} : await jsonlHeader(file) };
+  }).then((items) => items.filter((item): item is DiskJsonl => Boolean(item)));
 }
 function runtimeSession(runtime: AdapterRuntime, id: string): CliSession | undefined {
   if (runtime.sessions instanceof Map) {
@@ -182,11 +180,11 @@ async function safeDiskDelete(id: string, codexHome: string): Promise<boolean> {
       if (!hasTableWithColumns(db, "threads", ["id"])) {
         throw new Error("Codex 主索引库缺少 threads.id，已拒绝删除");
       }
-      return readProjectedRows<CodexRow>(db, "threads", ["id"]);
+      return readRows<CodexRow>(db, `SELECT 1 AS "found" FROM "threads" WHERE lower("id") = lower(?) LIMIT 1`, [safeId]);
     })(),
   );
   if (verification.immutableFallback) throw new Error("Codex 主索引库使用了不安全回退，已拒绝删除");
-  if (verification.value.some((row) => stringValue(row.id)?.toLowerCase() === safeId.toLowerCase())) {
+  if (verification.value.length > 0) {
     throw new Error("会话已存在于主索引库，已拒绝按磁盘残留删除");
   }
   const pending: string[] = [];
@@ -218,6 +216,7 @@ async function deleteCodexSessions(ids: string[], runtime: AdapterRuntime = {}):
   const succeededIds: string[] = [];
   const failedIds: Array<{ id: string; error: string }> = [];
   const codexHome = runtime.paths?.codexHome ?? (runtime as AdapterRuntime & { codexHome?: string }).codexHome;
+  const binary = resolveBinary("codex", runtime.env);
   for (const id of ids) {
     try {
       const safeId = assertCodexSessionId(id);
@@ -227,7 +226,7 @@ async function deleteCodexSessions(ids: string[], runtime: AdapterRuntime = {}):
         if (!codexHome) throw new Error("缺少 Codex 主目录，已拒绝删除磁盘孤儿");
         if (!(await safeDiskDelete(safeId, codexHome))) throw new Error("未找到对应的 Codex 磁盘会话文件");
       } else {
-        await invokeCommand(runtimeCommandRunner(runtime), resolveBinary("codex", runtime.env), ["delete", "--force", safeId], { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env });
+        await invokeCommand(runtimeCommandRunner(runtime), binary, ["delete", "--force", safeId], { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env });
       }
       succeededIds.push(id);
     } catch (error) {
@@ -253,6 +252,31 @@ export const codexAdapter: CliSessionAdapter = {
     const dbFile = await highestStateFile(ctx.paths.codexHome);
     let rows: CodexRow[] = [];
     let edges: CodexRow[] = [];
+    const catalogDb = path.join(ctx.paths.codexHome, "sqlite", "codex.db");
+    const catalogPromise = (async () => {
+      const catalog = new Map<string, CodexRow>();
+      const activeTurns = new Set<string>();
+      const catalogStat = await fs.promises.stat(catalogDb).catch(() => undefined);
+      if (catalogStat) {
+        try {
+          const detailed = await withSqliteReadOnlyDetailed(catalogDb, (db) => ({
+            catalog: readProjectedRows<CodexRow>(db, "local_thread_catalog", ["thread_id", "display_title", "cwd", "source_kind", "thread_source", "originator", "source_created_at", "source_updated_at"]),
+            turns: readProjectedRows<CodexRow>(db, "active_chat_turns", ["thread_id", "observed_at_ms"]),
+          }));
+          for (const row of detailed.value.catalog) {
+            const id = stringValue(row.thread_id); if (id) catalog.set(id, row);
+          }
+          for (const row of detailed.value.turns) {
+            const id = stringValue(row.thread_id); if (!id) continue;
+            const raw = numberValue(row.observed_at_ms);
+            const observed = raw === undefined ? Date.now() : raw < 1e12 ? raw * 1000 : raw;
+            if (Math.abs(Date.now() - observed) <= 2 * 60 * 60 * 1000) activeTurns.add(id);
+          }
+          if (detailed.immutableFallback) ctx.warnings.push("Codex 辅助数据库使用 WAL 回退只读快照，保留运行态保护记录");
+        } catch (error) { ctx.warnings.push(`Codex 辅助数据库读取失败: ${String(error)}`); }
+      }
+      return { catalog, activeTurns, catalogStat };
+    })();
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
     let indexReadable = false;
     if (dbExists) {
@@ -276,52 +300,36 @@ export const codexAdapter: CliSessionAdapter = {
         }
       } catch (error) { ctx.warnings.push(`Codex 数据库读取失败: ${String(error)}`); }
     }
-    const catalog = new Map<string, CodexRow>();
-    const activeTurns = new Set<string>();
-    const catalogDb = path.join(ctx.paths.codexHome, "sqlite", "codex.db");
-    const catalogStat = await fs.promises.stat(catalogDb).catch(() => undefined);
-    if (catalogStat) {
-      try {
-        const detailed = await withSqliteReadOnlyDetailed(catalogDb, (db) => ({
-          catalog: readProjectedRows<CodexRow>(db, "local_thread_catalog", ["thread_id", "display_title", "cwd", "source_kind", "thread_source", "originator", "source_created_at", "source_updated_at"]),
-          turns: readProjectedRows<CodexRow>(db, "active_chat_turns", ["thread_id", "observed_at_ms"]),
-        }));
-        for (const row of detailed.value.catalog) {
-            const id = stringValue(row.thread_id); if (id) catalog.set(id, row);
-        }
-        for (const row of detailed.value.turns) {
-            const id = stringValue(row.thread_id); if (!id) continue;
-            const raw = numberValue(row.observed_at_ms);
-            const observed = raw === undefined ? Date.now() : raw < 1e12 ? raw * 1000 : raw;
-            if (Math.abs(Date.now() - observed) <= 2 * 60 * 60 * 1000) activeTurns.add(id);
-        }
-        if (detailed.immutableFallback) {
-          ctx.warnings.push("Codex 辅助数据库使用 WAL 回退只读快照，保留运行态保护记录");
-        }
-      } catch (error) { ctx.warnings.push(`Codex 辅助数据库读取失败: ${String(error)}`); }
-    }
+    const { catalog, activeTurns, catalogStat } = await catalogPromise;
     const stateIds = new Set(rows.map((row) => stringValue(row.id)?.toLowerCase()).filter((id): id is string => Boolean(id)));
     const diskFiles = indexReadable ? await discoverDiskJsonl(ctx.paths.codexHome, stateIds) : [];
     const diskById = new Map<string, DiskJsonl>();
+    const diskByPath = new Map<string, number>();
     for (const file of diskFiles) {
       const key = file.id.toLowerCase();
       if (!diskById.has(key)) diskById.set(key, file);
+      diskByPath.set(path.resolve(file.file), file.bytes);
     }
     ctx.providerStats?.set("codex", { databaseBytes: await sqliteFileBytes(dbFile) });
     const parentByChild = new Map<string, string>();
+    const sourceById = new Map<string, Record<string, unknown> | undefined>();
     for (const edge of edges) {
       const child = stringValue(edge.child_thread_id); const parent = stringValue(edge.parent_thread_id);
       if (child && parent) parentByChild.set(child, parent);
     }
     for (const row of rows) {
-      const child = stringValue(row.id); const parent = stringValue(row.attached_thread_parent_id) ?? findNestedString(parseSource(row.source), "parent_thread_id");
+      const child = stringValue(row.id);
+      const source = child ? (sourceById.has(child) ? sourceById.get(child) : (sourceById.set(child, parseSource(row.source)), sourceById.get(child))) : undefined;
+      const parent = stringValue(row.attached_thread_parent_id) ?? findNestedString(source, "parent_thread_id");
       if (child && parent && !parentByChild.has(child)) parentByChild.set(child, parent);
     }
     const childIds = new Set(parentByChild.keys());
     const sessions = await mapWithConcurrency(rows, 16, async (row): Promise<CliSession | undefined> => {
       const id = stringValue(row.id); if (!id) return undefined;
-      const source = parseSource(row.source); const catalogRow = catalog.get(id) ?? catalog.get(id.toLowerCase()); const disk = diskById.get(id.toLowerCase());
-      const sessionRecord = await sessionRecordSize(stringValue(row.rollout_path));
+      const source = sourceById.get(id); const catalogRow = catalog.get(id) ?? catalog.get(id.toLowerCase()); const disk = diskById.get(id.toLowerCase());
+      const rolloutPath = stringValue(row.rollout_path);
+      const diskBytes = rolloutPath ? diskByPath.get(path.resolve(rolloutPath)) : undefined;
+      const sessionRecord = diskBytes === undefined ? await sessionRecordSize(rolloutPath) : { bytes: diskBytes, missing: false };
       const archivedAt = normalizeTimestampToIso(row.archived_at);
       const archived = booleanValue(row.archived) || Boolean(archivedAt) || Boolean(disk?.archived);
       const missing = sessionRecord.missing && !disk;

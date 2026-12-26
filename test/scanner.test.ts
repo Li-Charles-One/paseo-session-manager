@@ -10,8 +10,8 @@ import {
   scanSessionsRpc,
 } from "../shared/session-contracts";
 import { normalizeTimestampToIso } from "../server/adapters/types";
-import { antigravityAdapter } from "../server/adapters/antigravity";
-import { codexAdapter } from "../server/adapters/codex";
+import { antigravityAdapter, dirMetrics } from "../server/adapters/antigravity";
+import { codexAdapter, parseSource } from "../server/adapters/codex";
 import { opencodeAdapter } from "../server/adapters/opencode";
 import { claudeAdapter } from "../server/adapters/claude";
 import { inspectProcesses } from "../server/process-inspector";
@@ -841,6 +841,102 @@ test("does not warn when Claude projects directory is absent", async () => {
   const snapshot = await scanSessions({ paths, forceRefresh: true, listProcesses: () => "" });
   assert.equal(snapshot.installed.claude, false);
   assert.equal(snapshot.warnings.some((warning) => warning.includes("Claude")), false);
+});
+
+test("Paseo 聚合只统计有效文本并按订阅者优先", async () => {
+  const paths = fixture();
+  writeAgent(paths, "archived-codex", { provider: "codex", archivedAt: "2024-01-01T00:00:00.000Z" });
+  writeAgent(paths, "subscription-priority", { provider: "codex", archivedAt: "2024-01-01T00:00:00.000Z" });
+  fs.mkdirSync(path.join(paths.paseoHome, "projects"), { recursive: true });
+  fs.writeFileSync(path.join(paths.paseoHome, "projects", "projects.json"), "[]");
+  fs.writeFileSync(path.join(paths.paseoHome, "projects", "workspaces.v2.json"), "[]");
+  const db = createDatabase(path.join(paths.paseoHome, "paseo.db"), "CREATE TABLE timeline_scopes (agent_id, subagent_id); CREATE TABLE agent_subscriptions (subscriber_agent_id, target_agent_id);");
+  db.prepare("INSERT INTO timeline_scopes VALUES (?, ?)").run("archived-codex", "native-2");
+  db.prepare("INSERT INTO timeline_scopes VALUES (?, ?)").run("", "native-3");
+  db.prepare("INSERT INTO timeline_scopes VALUES (?, ?)").run(123, "native-4");
+  db.prepare("INSERT INTO agent_subscriptions VALUES (?, ?)").run("", "archived-codex");
+  db.prepare("INSERT INTO agent_subscriptions VALUES (?, ?)").run(null, "archived-codex");
+  db.prepare("INSERT INTO agent_subscriptions VALUES (?, ?)").run(123, "archived-codex");
+  db.prepare("INSERT INTO agent_subscriptions VALUES (?, ?)").run("subscription-priority", "archived-codex");
+  db.close();
+  const snapshot = await scanSessions({ paths, forceRefresh: true, listProcesses: () => "" });
+  const agent = snapshot.paseoAgents.find((item) => item.id === "archived-codex");
+  assert.equal(agent?.nativeSubagentCount, 1);
+  assert.equal(agent?.waitingOnCount, 3);
+  assert.equal(snapshot.paseoAgents.find((item) => item.id === "subscription-priority")?.waitingOnCount, 1);
+});
+
+test("Paseo agent_subscriptions 单列不会生成 COALESCE 单参错误", async () => {
+  const paths = fixture();
+  writeAgent(paths, "single-column", { provider: "codex", archivedAt: "2024-01-01T00:00:00.000Z" });
+  const db = createDatabase(path.join(paths.paseoHome, "paseo.db"), "CREATE TABLE agent_subscriptions (agent_id TEXT);");
+  db.prepare("INSERT INTO agent_subscriptions VALUES (?)").run("single-column");
+  db.close();
+  const snapshot = await scanSessions({ paths, forceRefresh: true, listProcesses: () => "" });
+  assert.equal(snapshot.paseoAgents.find((item) => item.id === "single-column")?.waitingOnCount, 1);
+  assert.equal(snapshot.warnings.some((warning) => warning.includes("Paseo 数据库读取失败")), false);
+});
+
+test("Codex 与 OpenCode 坏库扫描会写入数据库警告", async () => {
+  const paths = fixture();
+  fs.mkdirSync(path.join(paths.codexHome, "sqlite"), { recursive: true });
+  fs.writeFileSync(path.join(paths.codexHome, "sqlite", "codex.db"), "坏的 codex 数据库");
+  fs.writeFileSync(path.join(paths.opencodeHome, "opencode.db"), "坏的 opencode 数据库");
+  const codexWarnings: string[] = [];
+  const opencodeWarnings: string[] = [];
+  await codexAdapter.scan({ paths, warnings: codexWarnings });
+  await opencodeAdapter.scan({ paths, warnings: opencodeWarnings });
+  assert.equal(codexWarnings.some((warning) => warning.includes("Codex 辅助数据库读取失败")), true);
+  assert.equal(opencodeWarnings.some((warning) => warning.includes("OpenCode 数据库读取失败")), true);
+});
+
+test("Antigravity 大小写 UUID 共用索引且磁盘残留删除仍受主库保护", async () => {
+  const paths = fixture();
+  const upperId = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA";
+  const lowerId = upperId.toLowerCase();
+  const db = createDatabase(path.join(paths.antigravityHome, "conversation_summaries.db"), "CREATE TABLE conversation_summaries (conversation_id TEXT, step_count INTEGER);");
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, ?)").run(upperId, 1);
+  db.close();
+  fs.mkdirSync(path.join(paths.antigravityHome, "brain", lowerId), { recursive: true });
+  fs.writeFileSync(path.join(paths.antigravityHome, "brain", lowerId, "payload"), "disk");
+  const sessions = await antigravityAdapter.scan({ paths, warnings: [] });
+  assert.equal(sessions.some((session) => session.category === "orphan_files"), false);
+  assert.ok((sessions.find((session) => session.id === upperId)?.bytes ?? 0) > 0);
+  const result = await antigravityAdapter.deleteSessions!([lowerId], {
+    paths,
+    sessions: [{ id: lowerId, provider: "antigravity", category: "orphan_files", bytes: 1, installed: true, protected: false, protectionReasons: [] }],
+  });
+  assert.equal((result?.failedIds ?? []).length, 1);
+  assert.equal(fs.existsSync(path.join(paths.antigravityHome, "brain", lowerId)), true);
+});
+
+test("OpenCode storage 同名 JSON 只产生一条会话并保留一次字节计数", async () => {
+  const paths = fixture();
+  const id = "duplicate-storage-id";
+  fs.mkdirSync(path.join(paths.opencodeHome, "storage", "session", "one"), { recursive: true });
+  fs.mkdirSync(path.join(paths.opencodeHome, "storage", "session", "two"), { recursive: true });
+  fs.writeFileSync(path.join(paths.opencodeHome, "storage", "session", "one", `${id}.json`), JSON.stringify({ title: "one" }));
+  fs.writeFileSync(path.join(paths.opencodeHome, "storage", "session", "two", `${id}.json`), JSON.stringify({ title: "two" }));
+  const sessions = await opencodeAdapter.scan({ paths, warnings: [] });
+  assert.equal(sessions.filter((session) => session.id === id).length, 1);
+});
+
+test("Antigravity dirMetrics 递归计量并跳过软链", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-antigravity-metrics-"));
+  temporaryRoots.push(root);
+  fs.mkdirSync(path.join(root, "nested"), { recursive: true });
+  fs.writeFileSync(path.join(root, "a"), "1234");
+  fs.writeFileSync(path.join(root, "nested", "b"), "123456");
+  fs.symlinkSync(path.join(root, "a"), path.join(root, "nested", "link"));
+  const metrics = await dirMetrics(root);
+  assert.equal(metrics.bytes, 10);
+  assert.ok(metrics.newestMtimeMs > 0);
+});
+
+test("Codex parseSource 快速拒绝非 JSON 并保留嵌套字段", () => {
+  assert.equal(parseSource("exec"), undefined);
+  assert.deepEqual(parseSource(" {\"nested\": {\"id\": 1}} "), { nested: { id: 1 } });
+  assert.equal(parseSource(42), undefined);
 });
 
 

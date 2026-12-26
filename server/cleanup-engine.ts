@@ -29,6 +29,7 @@ import {
 import {
   cliAdapterRegistry,
 } from "./adapters/registry";
+import { mapWithConcurrency } from "./concurrency";
 import type {
   AdapterRuntime,
   CliSessionAdapter,
@@ -180,17 +181,18 @@ function pushSuccess(
 
 async function deletePaseoAgent(
   agent: PaseoAgent,
-  deps: CleanupEngineDeps,
+  runtime: AdapterRuntime,
+  paseoCli: string,
 ): Promise<void> {
   const id = assertSafeSessionId(agent.id, "Paseo Agent");
   await invokeCommand(
-    runtimeFromDeps(deps).runner,
-    resolvePaseoCli(runtimeFromDeps(deps).env),
+    runtime.runner,
+    paseoCli,
     ["delete", id, "--json"],
     {
-      timeout: deps.timeoutMs ?? deps.timeout,
-      maxBuffer: deps.maxBuffer,
-      env: runtimeFromDeps(deps).env,
+      timeout: runtime.timeoutMs ?? runtime.timeout,
+      maxBuffer: runtime.maxBuffer,
+      env: runtime.env,
     },
   );
 }
@@ -307,6 +309,8 @@ async function executeCleanupUnlocked(
   const protection = createProtectionEvaluator(snapshot, {
     callerEnv: deps.callerEnv,
   });
+  const baseRuntime = runtimeFromDeps(deps);
+  const paseoCli = resolvePaseoCli(baseRuntime.env);
   const succeeded: CleanupResult["succeeded"] = [];
   const failed: CleanupResult["failed"] = [];
   const skipped = [...selected.skipped.values()];
@@ -315,6 +319,7 @@ async function executeCleanupUnlocked(
   let cliDeletedCount = 0;
   let reclaimedBytes = 0;
 
+  const paseoToDelete: PaseoAgent[] = [];
   for (const agent of selected.paseo.values()) {
     const result = protection.paseoAgent(agent);
     if (result.protected) {
@@ -329,15 +334,25 @@ async function executeCleanupUnlocked(
       );
       continue;
     }
+    paseoToDelete.push(agent);
+  }
+  const paseoResults = await mapWithConcurrency(paseoToDelete, 8, async (agent) => {
     try {
-      await deletePaseoAgent(agent, deps);
-      paseoDeletedCount += 1;
-      reclaimedBytes += agent.bytes;
-      pushSuccess(succeeded, agent.id, "paseo_agent", agent.bytes);
+      await deletePaseoAgent(agent, baseRuntime, paseoCli);
+      return { agent, ok: true as const };
     } catch (error) {
-      failedPaseoIds.add(agent.id);
-      pushFailure(failed, agent.id, "paseo_agent", String(error));
-      warnings.push(`Paseo 会话 ${agent.id} 删除失败，已跳过其底层 CLI 会话`);
+      return { agent, ok: false as const, error: String(error) };
+    }
+  });
+  for (const result of paseoResults) {
+    if (result.ok) {
+      paseoDeletedCount += 1;
+      reclaimedBytes += result.agent.bytes;
+      pushSuccess(succeeded, result.agent.id, "paseo_agent", result.agent.bytes);
+    } else {
+      failedPaseoIds.add(result.agent.id);
+      pushFailure(failed, result.agent.id, "paseo_agent", result.error);
+      warnings.push(`Paseo 会话 ${result.agent.id} 删除失败，已跳过其底层 CLI 会话`);
     }
   }
 
@@ -431,60 +446,49 @@ async function executeCleanupUnlocked(
     }
   }
 
-  for (const [provider, sessions] of byProvider) {
+  const providerResults = await Promise.all([...byProvider].map(async ([provider, sessions]) => {
+    const localSucceeded: CleanupResult["succeeded"] = [];
+    const localFailed: CleanupResult["failed"] = [];
+    const localWarnings: string[] = [];
+    let localDeleted = 0;
+    let localBytes = 0;
     const adapter = deps.adapters?.get(provider) ?? cliAdapterRegistry.get(provider);
     if (!adapter?.deleteSessions) {
-      for (const session of sessions) {
-        pushFailure(
-          failed,
-          session.id,
-          "cli_session",
-          `${provider} 没有可用的删除适配器`,
-          provider,
-        );
-      }
-      continue;
+      for (const session of sessions) localFailed.push({ id: session.id, kind: "cli_session", provider, error: `${provider} 没有可用的删除适配器` });
+      return { localSucceeded, localFailed, localWarnings, localDeleted, localBytes };
     }
     try {
-      const operation = (await adapter.deleteSessions(
-        sessions.map((session) => session.id),
-        runtimeFromDeps(deps, sessions),
-      )) ?? {};
-      const failedIds = new Map(
-        (operation.failedIds ?? []).map((item) => [item.id, item.error]),
-      );
+      const operation = (await adapter.deleteSessions(sessions.map((session) => session.id), { ...baseRuntime, sessions })) ?? {};
+      const failedIds = new Map((operation.failedIds ?? []).map((item) => [item.id, item.error]));
       const succeededIds = new Set(operation.succeededIds ?? []);
-      if (operation.warnings) {
-        warnings.push(...operation.warnings);
-      }
+      if (operation.warnings) localWarnings.push(...operation.warnings);
       for (const session of sessions) {
         const error = failedIds.get(session.id);
         if (error) {
-          pushFailure(failed, session.id, "cli_session", error, provider);
-          warnings.push(`${provider} 会话 ${session.id} 删除失败: ${error}`);
-          continue;
+          localFailed.push({ id: session.id, kind: "cli_session", provider, error });
+          localWarnings.push(`${provider} 会话 ${session.id} 删除失败: ${error}`);
+        } else if (!succeededIds.has(session.id)) {
+          localFailed.push({ id: session.id, kind: "cli_session", provider, error: "适配器未确认删除" });
+          localWarnings.push(`${provider} 会话 ${session.id} 未得到删除确认`);
+        } else {
+          localDeleted += 1;
+          localBytes += session.bytes;
+          localSucceeded.push({ id: session.id, kind: "cli_session", provider, bytes: session.bytes });
         }
-        if (!succeededIds.has(session.id)) {
-          pushFailure(failed, session.id, "cli_session", "适配器未确认删除", provider);
-          warnings.push(`${provider} 会话 ${session.id} 未得到删除确认`);
-          continue;
-        }
-        cliDeletedCount += 1;
-        reclaimedBytes += session.bytes;
-        pushSuccess(
-          succeeded,
-          session.id,
-          "cli_session",
-          session.bytes,
-          provider,
-        );
       }
     } catch (error) {
-      warnings.push(`${provider} 批量删除失败: ${String(error)}`);
-      for (const session of sessions) {
-        pushFailure(failed, session.id, "cli_session", String(error), provider);
-      }
+      const message = String(error);
+      localWarnings.push(`${provider} 批量删除失败: ${message}`);
+      for (const session of sessions) localFailed.push({ id: session.id, kind: "cli_session", provider, error: message });
     }
+    return { localSucceeded, localFailed, localWarnings, localDeleted, localBytes };
+  }));
+  for (const result of providerResults) {
+    succeeded.push(...result.localSucceeded);
+    failed.push(...result.localFailed);
+    warnings.push(...result.localWarnings);
+    cliDeletedCount += result.localDeleted;
+    reclaimedBytes += result.localBytes;
   }
 
   const uniqueSkipped = new Map<string, CleanupResult["skipped"][number]>();

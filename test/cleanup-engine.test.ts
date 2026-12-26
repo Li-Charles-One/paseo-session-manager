@@ -666,6 +666,70 @@ test("Antigravity 批量失败时逐条重试并定位失败 ID", async () => {
   assert.deepEqual(calls[0], ["conversations", "clean", "--yes", "one", "two", "bad"]);
 });
 
+test("清理 Phase 1 并发后仍按输入顺序进入 Phase 2", async () => {
+  const agents = ["a", "b", "c"].map((id) => paseoAgent(id));
+  const sessions = agents.map((agent) => cliSession(`agy-${agent.id}`, { paseoAgentId: agent.id }));
+  const current = snapshot(agents, sessions);
+  const calls: string[] = [];
+  const phase1Finished: number[] = [];
+  let phase2Started = 0;
+  const runner: CommandRunnerFunction = async (command, args) => {
+    calls.push(`${command} ${args.join(" ")}`);
+    await new Promise((resolve) => setTimeout(resolve, args[1] === "a" ? 30 : args[1] === "b" ? 10 : 1));
+    phase1Finished.push(Date.now());
+    return { stdout: "", stderr: "" };
+  };
+  const result = await executeCleanup({ preset: "archived_paseo", cascadeDeleteCli: true, includeNativeSubagents: true, confirm: true }, {
+    ...depsFor(current, calls),
+    runner,
+    adapters: new Map([["antigravity", { ...antigravityAdapter, deleteSessions: async (ids: string[]) => { phase2Started = Date.now(); calls.push("cli adapter"); return { succeededIds: ids }; } }]]),
+  });
+  assert.deepEqual(result.succeeded.filter((item) => item.kind === "paseo_agent").map((item) => item.id), ["a", "b", "c"]);
+  assert.equal(result.cliDeletedCount, 3);
+  const cliIndex = calls.indexOf("cli adapter");
+  assert.ok(cliIndex > -1);
+  const paseoIndexes = calls.map((call, index) => call.includes(" delete ") ? index : -1).filter((index) => index >= 0);
+  assert.ok(paseoIndexes.length > 0 && Math.max(...paseoIndexes) < cliIndex);
+  assert.ok(phase2Started >= Math.max(...phase1Finished));
+});
+
+test("Antigravity 根目录软链在 CLI 前拒绝且不进入逐条重试", async () => {
+  const paths = fixturePaths();
+  const outside = path.join(path.dirname(paths.antigravityHome), "antigravity-outside");
+  fs.mkdirSync(outside, { recursive: true });
+  fs.rmSync(paths.antigravityHome, { recursive: true, force: true });
+  fs.symlinkSync(outside, paths.antigravityHome, "dir");
+  const calls: string[][] = [];
+  const result = await antigravityAdapter.deleteSessions!(["17171717-1717-1717-1717-171717171717"], {
+    paths,
+    sessions: [{ id: "17171717-1717-1717-1717-171717171717", provider: "antigravity", category: "standalone_cli", bytes: 1, installed: true, protected: false, protectionReasons: [] }],
+    runner: async (_command, args) => {
+      calls.push(args);
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(calls.length, 0);
+  assert.equal((result?.failedIds ?? []).length, 1);
+});
+
+test("Phase 2 Provider 抛错不阻塞其他 Provider", async () => {
+  const sessions = [
+    cliSession("agy-one", { category: "standalone_cli", paseoAgentId: undefined }),
+    cliSession("codex-one", { provider: "codex", category: "standalone_cli", paseoAgentId: undefined }),
+  ];
+  const current = snapshot([], sessions);
+  const calls: string[] = [];
+  const result = await executeCleanup({ preset: "custom", cascadeDeleteCli: false, includeNativeSubagents: false, cliTargets: sessions.map((session) => ({ provider: session.provider, sessionId: session.id })), confirm: true }, {
+    ...depsFor(current, calls),
+    adapters: new Map([
+      ["antigravity", { ...antigravityAdapter, deleteSessions: async () => { throw new Error("agy fail"); } }],
+      ["codex", { ...codexAdapter, deleteSessions: async (ids: string[]) => ({ succeededIds: ids }) }],
+    ]),
+  });
+  assert.ok(result.failed.some((item) => item.provider === "antigravity"));
+  assert.ok(result.succeeded.some((item) => item.provider === "codex" && item.id === "codex-one"));
+});
+
 test("参数注入和 Codex 非 UUID 在外部调用前直接拒绝", async () => {
   assert.throws(() => assertSafeSessionId("../tmp", "Antigravity"));
   assert.throws(() => assertSafeSessionId("-rf", "Antigravity"));

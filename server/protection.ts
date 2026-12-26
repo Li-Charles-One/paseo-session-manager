@@ -21,6 +21,12 @@ export interface ProtectionEvaluator {
   cliSession(session: CliSession): ProtectionEvaluation;
 }
 
+export const UNPROTECTED_EVALUATION: ProtectionEvaluation = Object.freeze({
+  protected: false,
+  reasons: Object.freeze([]) as unknown as ProtectionReason[],
+  reasonText: "未命中保护锁",
+});
+
 function uniqueReasons(reasons: ProtectionReason[]): ProtectionReason[] {
   return [...new Set(reasons)];
 }
@@ -388,13 +394,12 @@ function createProtectionState(
   const agents = new Map<string, ProtectionEvaluation>();
   const sessions = new Map<string, ProtectionEvaluation>();
   for (const agent of snapshot.paseoAgents) {
-    agents.set(agent.id, evaluation(agentReasons.get(agent.id) ?? []));
+    const reasons = agentReasons.get(agent.id);
+    if (reasons?.length) agents.set(agent.id, evaluation(reasons));
   }
   for (const session of snapshot.cliSessions) {
-    sessions.set(
-      cliKey(session),
-      evaluation(sessionReasons.get(cliKey(session)) ?? []),
-    );
+    const reasons = sessionReasons.get(cliKey(session));
+    if (reasons?.length) sessions.set(cliKey(session), evaluation(reasons));
   }
   return { agents, sessions };
 }
@@ -406,10 +411,10 @@ export function createProtectionEvaluator(
   const state = createProtectionState(snapshot, context);
   return {
     paseoAgent(agent) {
-      return state.agents.get(agent.id) ?? evaluation([]);
+      return state.agents.get(agent.id) ?? UNPROTECTED_EVALUATION;
     },
     cliSession(session) {
-      return state.sessions.get(cliKey(session)) ?? evaluation([]);
+      return state.sessions.get(cliKey(session)) ?? UNPROTECTED_EVALUATION;
     },
   };
 }

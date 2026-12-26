@@ -169,7 +169,8 @@ function quotedIdentifier(value: string, kind: string): string {
   return `"${value}"`;
 }
 
-function tableColumns(db: DatabaseSync, table: string): Set<string> {
+export function getTableColumns(db: DatabaseSync, table: string): Set<string> {
+  assertIdentifier(table, "表");
   const rows = readRows<{ name?: SQLOutputValue }>(
     db,
     `PRAGMA table_info(${quotedIdentifier(table, "表")})`,
@@ -187,7 +188,7 @@ export function hasColumn(
   column: string,
 ): boolean {
   assertIdentifier(column, "列");
-  return tableColumns(db, table).has(column);
+  return getTableColumns(db, table).has(column);
 }
 
 export function readProjectedRows<T extends SqliteRow = SqliteRow>(
@@ -196,7 +197,7 @@ export function readProjectedRows<T extends SqliteRow = SqliteRow>(
   desiredColumns: readonly string[],
   extraWhere?: string,
 ): T[] {
-  const columns = tableColumns(db, table);
+  const columns = getTableColumns(db, table);
   const projected = desiredColumns.filter((column) => {
     assertIdentifier(column, "列");
     return columns.has(column);
@@ -228,7 +229,7 @@ export function hasTableWithColumns(
   requiredColumns: string[],
 ): boolean {
   if (!hasTable(db, table)) return false;
-  const columns = tableColumns(db, table);
+  const columns = getTableColumns(db, table);
   return requiredColumns.every((column) => {
     assertIdentifier(column, "列");
     return columns.has(column);
@@ -245,15 +246,14 @@ export function readRowsIfTable<T extends SqliteRow = SqliteRow>(
 }
 
 export async function sqliteFileBytes(file: string): Promise<number> {
-  let total = 0;
-  for (const suffix of ["", "-wal", "-shm"]) {
+  const sizes = await Promise.all(["", "-wal", "-shm"].map(async (suffix) => {
     try {
-      total += (await fs.promises.stat(`${file}${suffix}`)).size;
+      return (await fs.promises.stat(`${file}${suffix}`)).size;
     } catch {
-      // A database can legitimately have no WAL or shared-memory sidecar.
+      return 0;
     }
-  }
-  return total;
+  }));
+  return sizes.reduce((sum, size) => sum + size, 0);
 }
 
 export function closeReadonlyDatabase(db: DatabaseSync): void {

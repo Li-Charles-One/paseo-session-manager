@@ -16,6 +16,7 @@ import {
   antigravityAdapter,
 } from "../server/adapters/antigravity";
 import { invalidateScanCache, scanSessions } from "../server/scanner";
+import { createProtectionEvaluator } from "../server/protection";
 import type { ScanPaths } from "../server/adapters/types";
 
 function largeSnapshot(): SessionInventorySnapshot {
@@ -168,6 +169,8 @@ test("Scanner handles 600 Paseo files and 900 CLI rows", async () => {
     });
     assert.equal(snapshot.paseoAgents.length, 600);
     assert.equal(snapshot.cliSessions.length, 900);
+    assert.notStrictEqual(snapshot.paseoAgents[0].protectionReasons, snapshot.paseoAgents[1].protectionReasons);
+    assert.notStrictEqual(snapshot.cliSessions[0].protectionReasons, snapshot.cliSessions[1].protectionReasons);
     assert.doesNotThrow(() => SessionInventorySnapshotSchema.parse(snapshot));
     const preview = await previewCleanup(
       { preset: "archived_paseo", cascadeDeleteCli: false, includeNativeSubagents: false },
@@ -467,4 +470,16 @@ test("Corrupt JSON, missing tables and missing directories produce warnings with
   assert.ok(snapshot.warnings.some((warning) => warning.includes("Agent")));
   assert.doesNotThrow(() => SessionInventorySnapshotSchema.parse(snapshot));
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("大规模未保护节点复用冻结评估结果且不共享可变原因数组", () => {
+  const snapshot = largeSnapshot();
+  const evaluator = createProtectionEvaluator(snapshot, { callerEnv: {} });
+  const first = evaluator.paseoAgent(snapshot.paseoAgents[300]);
+  const second = evaluator.paseoAgent(snapshot.paseoAgents[301]);
+  assert.strictEqual(first, second);
+  assert.equal(Object.isFrozen(first), true);
+  assert.equal(Object.isFrozen(first.reasons), true);
+  assert.equal(first.protected, false);
+  assert.deepEqual(first.reasons, []);
 });

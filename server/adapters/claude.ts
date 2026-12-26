@@ -79,16 +79,21 @@ interface ClaudeHeader {
   title?: string;
 }
 
-async function readClaudeHeader(file: string): Promise<ClaudeHeader> {
+async function readClaudeHeader(file: string): Promise<{ header: ClaudeHeader; size: number; mtimeMs: number } | undefined> {
   let handle: fs.promises.FileHandle | undefined;
   let text: string;
+  let size = 0;
+  let mtimeMs = 0;
   try {
     handle = await fs.promises.open(file, "r");
+    const stat = await handle.stat();
+    size = stat.size;
+    mtimeMs = stat.mtimeMs;
     const buffer = Buffer.alloc(4096);
     const result = await handle.read(buffer, 0, buffer.length, 0);
     text = buffer.subarray(0, result.bytesRead).toString("utf8");
   } catch {
-    return {};
+    return undefined;
   } finally {
     try { await handle?.close(); } catch { /* file may disappear */ }
   }
@@ -128,7 +133,7 @@ async function readClaudeHeader(file: string): Promise<ClaudeHeader> {
       if (compact) title = compact.slice(0, 120);
     }
   }
-  return { cwd, gitBranch, timestamp, title };
+  return { header: { cwd, gitBranch, timestamp, title }, size, mtimeMs };
 }
 
 function claudeFileInfo(root: string, file: string): { category: CliSession["category"]; parentCliSessionId?: string } {
@@ -285,8 +290,8 @@ export const claudeAdapter: CliSessionAdapter = {
     const sessionFiles = await filesPromise;
     return mapWithConcurrency(sessionFiles, 16, async (file) => {
       const id = path.basename(file, ".jsonl");
-      const stat = await fs.promises.stat(file).catch(() => undefined);
-      const header = await readClaudeHeader(file);
+      const loaded = await readClaudeHeader(file);
+      const header = loaded?.header ?? {};
       const relation = claudeFileInfo(root, file);
       return {
         id,
@@ -296,9 +301,9 @@ export const claudeAdapter: CliSessionAdapter = {
         cwd: header.cwd,
         metadata: header.gitBranch ? { gitBranch: header.gitBranch } : undefined,
         title: header.title,
-        bytes: stat?.size ?? 0,
+        bytes: loaded?.size ?? 0,
         createdAt: normalizeTimestampToIso(header.timestamp),
-        updatedAt: stat ? new Date(stat.mtimeMs).toISOString() : undefined,
+        updatedAt: loaded ? new Date(loaded.mtimeMs).toISOString() : undefined,
         installed,
         protected: false,
         protectionReasons: [],

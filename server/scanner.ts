@@ -22,6 +22,7 @@ import {
 import { cliAdapters } from "./adapters/registry";
 import type { ScanPaths } from "./adapters/types";
 import { createProtectionEvaluator } from "./protection";
+import { mapWithConcurrency } from "./concurrency";
 
 export const defaultScanPaths = (): ScanPaths => {
   const home = os.homedir();
@@ -159,12 +160,12 @@ function protectSessions(
   for (const agent of agents) {
     const result = evaluator.paseoAgent(agent);
     agent.protected = result.protected;
-    agent.protectionReasons = result.reasons;
+    agent.protectionReasons = result.protected ? [...result.reasons] : [];
   }
   for (const session of sessions) {
     const result = evaluator.cliSession(session);
     session.protected = result.protected;
-    session.protectionReasons = result.reasons;
+    session.protectionReasons = result.protected ? [...result.reasons] : [];
   }
 }
 
@@ -175,6 +176,20 @@ async function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): 
       .filter((agent) => isActiveAgent(agent) && agent.cwd)
       .map((agent) => path.resolve(agent.cwd as string)),
   );
+  const missingCwdSessions = sessions.filter((session) => {
+    const desktopOrIde = session.sourceClient === "Codex 桌面端" || session.sourceClient === "VS Code / IDE";
+    return !paseo.agentByProviderSession?.has(`${session.provider}:${session.id}`) &&
+      session.category === "standalone_cli" && !desktopOrIde && session.cwd && paseoManagedCwd.test(session.cwd) && !activeCwds.has(path.resolve(session.cwd));
+  });
+  const missingBySession = new Map<string, boolean>();
+  await mapWithConcurrency(missingCwdSessions, 16, async (session) => {
+    try {
+      await fs.promises.stat(session.cwd as string);
+      missingBySession.set(sessionKey(session), false);
+    } catch (error) {
+      missingBySession.set(sessionKey(session), (error as NodeJS.ErrnoException)?.code === "ENOENT");
+    }
+  });
   for (const session of sessions) {
     const linked = paseo.agentByProviderSession?.get(
       `${session.provider}:${session.id}`,
@@ -183,14 +198,7 @@ async function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): 
       session.paseoAgentId = undefined;
       session.paseoRootAgentId = undefined;
       const desktopOrIde = session.sourceClient === "Codex 桌面端" || session.sourceClient === "VS Code / IDE";
-      let missingCwd = false;
-      if (session.cwd && paseoManagedCwd.test(session.cwd) && !activeCwds.has(path.resolve(session.cwd))) {
-        try {
-          await fs.promises.stat(session.cwd);
-        } catch (error) {
-          missingCwd = (error as NodeJS.ErrnoException)?.code === "ENOENT";
-        }
-      }
+      const missingCwd = missingBySession.get(sessionKey(session)) ?? false;
       if (session.category === "standalone_cli" && !desktopOrIde && session.cwd && missingCwd) {
         session.category = "paseo_orphan";
         session.sourceClient = "Paseo 已删";
@@ -506,13 +514,34 @@ async function scanSessionsUncached(
   const cleanableSets = buildReclaimSets(paseo.agents, unique);
   const junkBytes = bytesForKeys(cleanableSets.junk, byKey);
   const standaloneBytes = bytesForKeys(cleanableSets.standalone, byKey);
-  const cleanableArchivedBytes = bytesForKeys(cleanableSets.cleanableArchived, byKey) + paseo.agents
-    .filter((agent) => Boolean(agent.archivedAt) && !agent.protected)
-    .reduce((sum, agent) => sum + agent.bytes, 0);
-  const cleanableAgentBytes = paseo.agents
-    .filter((agent) => Boolean(agent.archivedAt) && !agent.protected)
-    .reduce((sum, agent) => sum + agent.bytes, 0);
-  const sessionBytes = unique.reduce((sum, session) => sum + session.bytes, 0);
+  let cleanableAgentBytes = 0;
+  let activePaseoCount = 0;
+  let archivedPaseoCount = 0;
+  let paseoOrphanCount = 0;
+  let paseoOrphanBytes = 0;
+  let orphanFilesCount = 0;
+  let orphanFilesBytes = 0;
+  let sessionBytes = 0;
+  for (const agent of paseo.agents) {
+    if (agent.archivedAt) {
+      archivedPaseoCount += 1;
+      if (!agent.protected) cleanableAgentBytes += agent.bytes;
+    } else {
+      activePaseoCount += 1;
+    }
+  }
+  for (const session of unique) {
+    sessionBytes += session.bytes;
+    if (session.protected) continue;
+    if (session.category === "paseo_orphan") {
+      paseoOrphanCount += 1;
+      paseoOrphanBytes += session.bytes;
+    } else if (session.category === "orphan_files") {
+      orphanFilesCount += 1;
+      orphanFilesBytes += session.bytes;
+    }
+  }
+  const cleanableArchivedBytes = bytesForKeys(cleanableSets.cleanableArchived, byKey) + cleanableAgentBytes;
   const databaseBytes = [...providerStats.values()].reduce(
     (sum, stats) => sum + (stats.databaseBytes ?? 0),
     0,
@@ -524,8 +553,6 @@ async function scanSessionsUncached(
     cleanableSets.total,
     cleanableSets.junk,
   );
-  const activePaseoCount = paseo.agents.filter((agent) => !agent.archivedAt).length;
-  const archivedPaseoCount = paseo.agents.filter((agent) => Boolean(agent.archivedAt)).length;
   const runningProcesses = processes.map((process) => ({
     pid: process.pid,
     provider: processProvider(process.kind),
@@ -548,10 +575,10 @@ async function scanSessionsUncached(
       cleanableArchivedBytes,
       cliJunkCount: cleanableSets.junk.size,
       cliJunkBytes: junkBytes,
-      paseoOrphanCount: unique.filter((session) => !session.protected && session.category === "paseo_orphan").length,
-      paseoOrphanBytes: unique.filter((session) => !session.protected && session.category === "paseo_orphan").reduce((sum, session) => sum + session.bytes, 0),
-      orphanFilesCount: unique.filter((session) => !session.protected && session.category === "orphan_files").length,
-      orphanFilesBytes: unique.filter((session) => !session.protected && session.category === "orphan_files").reduce((sum, session) => sum + session.bytes, 0),
+      paseoOrphanCount,
+      paseoOrphanBytes,
+      orphanFilesCount,
+      orphanFilesBytes,
       standaloneCliCount: cleanableSets.standalone.size,
       standaloneCliBytes: standaloneBytes,
       totalReclaimableCount: paseo.agents.filter((agent) => Boolean(agent.archivedAt) && !agent.protected).length + cleanableSets.total.size,
@@ -577,21 +604,6 @@ async function scanSessionsUncached(
   return snapshot;
 }
 
-function stableValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(stableValue);
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return Object.fromEntries(
-      Object.keys(record)
-        .sort()
-        .map((key) => [key, stableValue(record[key])]),
-    );
-  }
-  return value;
-}
-
 function cacheKey(
   paths: ScanPaths,
   callerEnv: Record<string, string | undefined>,
@@ -605,17 +617,7 @@ function cacheKey(
       processListerIds.set(listProcesses, processListerId);
     }
   }
-  return JSON.stringify(
-    stableValue({
-      callerEnv: {
-        PASEO_AGENT_ID: callerEnv.PASEO_AGENT_ID ?? "",
-        ANTIGRAVITY_CONVERSATION_ID:
-          callerEnv.ANTIGRAVITY_CONVERSATION_ID ?? "",
-      },
-      listProcesses: processListerId,
-      paths,
-    }),
-  );
+  return [paths.paseoHome, paths.antigravityHome, paths.codexHome, paths.opencodeHome, paths.claudeHome, callerEnv.PASEO_AGENT_ID ?? "", callerEnv.ANTIGRAVITY_CONVERSATION_ID ?? "", processListerId].join("\0");
 }
 
 async function scanSessionsInternal(

@@ -12,6 +12,7 @@ import {
 import { mapWithConcurrency } from "../concurrency";
 import {
   hasTableWithColumns,
+  readRows,
   readProjectedRows,
   sqliteFileBytes,
   withSqliteReadOnlyDetailed,
@@ -71,22 +72,62 @@ async function dirMetrics(dir: string): Promise<{ bytes: number; newestMtimeMs: 
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) {
-        continue;
-      }
-      const child = path.join(current, entry.name);
-      const childStat = await fs.promises.lstat(child).catch(() => undefined);
-      if (!childStat) continue;
-      newestMtimeMs = Math.max(newestMtimeMs, childStat.mtimeMs);
-      if (childStat.isDirectory()) {
-        stack.push(child);
-      } else {
-        total += childStat.size;
+    for (let offset = 0; offset < entries.length; offset += 16) {
+      const batch = entries.slice(offset, offset + 16);
+      const stats = await Promise.all(batch.map(async (entry) => {
+        if (entry.isSymbolicLink()) return undefined;
+        const child = path.join(current, entry.name);
+        return { child, stat: await fs.promises.lstat(child).catch(() => undefined) };
+      }));
+      for (const item of stats) {
+        if (!item?.stat) continue;
+        newestMtimeMs = Math.max(newestMtimeMs, item.stat.mtimeMs);
+        if (item.stat.isDirectory()) {
+          stack.push(item.child);
+        } else {
+          total += item.stat.size;
+        }
       }
     }
   }
   return { bytes: total, newestMtimeMs };
+}
+
+interface DirectoryIndex {
+  conversationFilesById: Map<string, string[]>;
+  brainDirs: Map<string, string>;
+  annotationFiles: Map<string, string>;
+}
+
+async function readDirectoryIndex(home: string): Promise<DirectoryIndex> {
+  const conversationFilesById = new Map<string, string[]>();
+  const brainDirs = new Map<string, string>();
+  const annotationFiles = new Map<string, string>();
+  const [conversations, brain, annotations] = await Promise.all([
+    fs.promises.readdir(path.join(home, "conversations"), { withFileTypes: true }).catch(() => [] as fs.Dirent[]),
+    fs.promises.readdir(path.join(home, "brain"), { withFileTypes: true }).catch(() => [] as fs.Dirent[]),
+    fs.promises.readdir(path.join(home, "annotations"), { withFileTypes: true }).catch(() => [] as fs.Dirent[]),
+  ]);
+  for (const entry of conversations) {
+    if (entry.isSymbolicLink() || !entry.isFile() || !/\.db(?:-wal|-shm)?$/.test(entry.name)) continue;
+    const id = entry.name.replace(/\.db(?:-wal|-shm)?$/, "");
+    const key = id.toLowerCase();
+    const files = conversationFilesById.get(key) ?? [];
+    files.push(path.join(home, "conversations", entry.name));
+    conversationFilesById.set(key, files);
+  }
+  for (const entry of brain) {
+    if (!entry.isSymbolicLink() && entry.isDirectory()) {
+      brainDirs.set(entry.name.toLowerCase(), entry.name);
+    }
+  }
+  for (const entry of annotations) {
+    if (!entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith(".pbtxt")) {
+      const id = entry.name.slice(0, -6);
+      annotationFiles.set(id.toLowerCase(), id);
+    }
+  }
+  return { conversationFilesById, brainDirs, annotationFiles };
 }
 
 async function dirBytes(dir: string): Promise<number> {
@@ -159,6 +200,7 @@ function workspaceCwd(value: unknown): string | undefined {
 
 async function orphanDiskRows(
   home: string,
+  index: DirectoryIndex,
   indexedIds: Set<string>,
 ): Promise<CliSession[]> {
   const pathsById = new Map<string, string[]>();
@@ -167,56 +209,36 @@ async function orphanDiskRows(
     try {
       const safeId = assertSafeSessionId(id, "Antigravity");
       if (!uuid.test(safeId)) return;
-      if (indexedIds.has(safeId)) {
+      const key = safeId.toLowerCase();
+      if (indexedIds.has(key)) {
         return;
       }
-      const paths = pathsById.get(safeId) ?? [];
+      const paths = pathsById.get(key) ?? [];
       paths.push(target);
-      pathsById.set(safeId, paths);
+      pathsById.set(key, paths);
     } catch {
       // Hidden files and malformed IDs are ignored.
     }
   };
-  const conversations = await fs.promises.readdir(path.join(home, "conversations"), {
-    withFileTypes: true,
-  }).catch(() => [] as fs.Dirent[]);
-  for (const entry of conversations) {
-    if (!entry.isSymbolicLink() && entry.isFile() && /\.db(?:-wal|-shm)?$/.test(entry.name)) {
-      add(entry.name.replace(/\.db(?:-wal|-shm)?$/, ""), path.join(home, "conversations", entry.name));
-    }
+  for (const [id, targets] of index.conversationFilesById) {
+    for (const target of targets) add(id, target);
   }
-  const brain = await fs.promises.readdir(path.join(home, "brain"), {
-    withFileTypes: true,
-  }).catch(() => [] as fs.Dirent[]);
-  for (const entry of brain) {
-    if (!entry.isSymbolicLink() && entry.isDirectory()) {
-      add(entry.name, path.join(home, "brain", entry.name));
-    }
-  }
-  const annotations = await fs.promises.readdir(path.join(home, "annotations"), {
-    withFileTypes: true,
-  }).catch(() => [] as fs.Dirent[]);
-  for (const entry of annotations) {
-    if (!entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith(".pbtxt")) {
-      add(entry.name.slice(0, -6), path.join(home, "annotations", entry.name));
-    }
-  }
+  for (const id of index.brainDirs.values()) add(id, path.join(home, "brain", id));
+  for (const id of index.annotationFiles.values()) add(id, path.join(home, "annotations", `${id}.pbtxt`));
 
-  const result = await mapWithConcurrency([...pathsById], 8, async ([id, targets]): Promise<CliSession> => {
+  const result = await mapWithConcurrency([...pathsById.values()], 8, async (targets): Promise<CliSession> => {
+    const id = path.basename(targets[0]).replace(/\.db(?:-wal|-shm)?$|\.pbtxt$/, "") || path.basename(path.dirname(targets[0]));
     let bytes = 0;
     let newest = 0;
     let recentWal = false;
     for (const target of targets) {
-      const targetStat = await fs.promises.lstat(target).catch(() => undefined);
-      const targetMetrics = target.endsWith(".db") || target.endsWith(".db-wal") || target.endsWith(".db-shm") || target.endsWith(".pbtxt")
-        ? { bytes: await fileBytes(target), newestMtimeMs: targetStat?.mtimeMs ?? 0 }
-        : await dirMetrics(target);
+      const isFile = /\.db(?:-wal|-shm)?$/.test(target) || target.endsWith(".pbtxt");
+      const targetMetrics = isFile
+        ? await fs.promises.lstat(target).then((targetStat) => ({ bytes: targetStat.isSymbolicLink() ? 0 : targetStat.size, newestMtimeMs: targetStat.mtimeMs, recentWal: target.endsWith(".db-wal") && targetStat.size > 0 })).catch(() => ({ bytes: 0, newestMtimeMs: 0, recentWal: false }))
+        : { ...(await dirMetrics(target)), recentWal: false };
       bytes += targetMetrics.bytes;
       newest = Math.max(newest, targetMetrics.newestMtimeMs);
-      if (targetStat?.mtimeMs && targetStat.mtimeMs > newest) {
-        newest = targetStat.mtimeMs;
-      }
-      if (target.endsWith(".db-wal") && (targetStat?.size ?? 0) > 0) recentWal = true;
+      if (targetMetrics.recentWal) recentWal = true;
     }
     const recentActivity = recentWal || (newest > 0 && Date.now() - newest < 10 * 60_000);
     return {
@@ -271,7 +293,7 @@ async function deleteAntigravitySessions(
       diskOnlyIds.add(id);
     }
   }
-  const dbIds = safeIds.filter((id) => !diskOnlyIds.has(id));
+  const dbIds = [...new Set(safeIds.filter((id) => !diskOnlyIds.has(id)))];
   const home = runtime.paths?.antigravityHome ?? runtime.antigravityHome;
 
   const removeDiskOnly = async (id: string, includeConversation = true): Promise<void> => {
@@ -292,10 +314,10 @@ async function deleteAntigravitySessions(
       if (!hasTableWithColumns(db, "conversation_summaries", ["conversation_id"])) {
         throw new Error("Antigravity 主索引库缺少 conversation_summaries.conversation_id，已拒绝删除");
       }
-      return readProjectedRows<AntigravityRow>(db, "conversation_summaries", ["conversation_id"]);
+      return readRows<AntigravityRow>(db, `SELECT 1 AS "found" FROM "conversation_summaries" WHERE lower("conversation_id") = lower(?) LIMIT 1`, [id]);
     });
     if (verification.immutableFallback) throw new Error("Antigravity 主索引库使用了不安全回退，已拒绝删除");
-    if (verification.value.some((row) => stringValue(row.conversation_id) === id)) {
+    if (verification.value.length > 0) {
       throw new Error("会话已存在于主索引库，已拒绝按磁盘残留删除");
     }
     const targets = [
@@ -348,66 +370,100 @@ async function deleteAntigravitySessions(
     }
   };
 
-  for (const id of diskOnlyIds) {
+  const diskResults = await mapWithConcurrency([...diskOnlyIds], 8, async (id) => {
     try {
       await removeDiskOnly(id);
-      succeededIds.push(id);
+      return { id, ok: true as const };
     } catch (error) {
-      failedIds.push({ id, error: safeError(error, "磁盘残留删除失败") });
+      return { id, ok: false as const, error: safeError(error, "磁盘残留删除失败") };
     }
+  });
+  for (const result of diskResults) {
+    if (result.ok) succeededIds.push(result.id);
+    else failedIds.push({ id: result.id, error: result.error });
   }
 
-  const cleanupDbResidue = async (id: string): Promise<void> => {
-    if (!home) {
+  const cleanupDbResidue = async (id: string, validatedHomeReal?: string): Promise<void> => {
+    if (!home || !validatedHomeReal) {
       return;
     }
-    try {
-      let homeStat: fs.Stats;
-      try {
-        homeStat = await fs.promises.lstat(home);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    const pending: Array<{ target: string; directory: boolean }> = [];
+    for (const [bucket, name] of [["brain", id], ["annotations", `${id}.pbtxt`]] as const) {
+      assertSafeSessionId(id, "Antigravity");
+      const bucketPath = path.join(home, bucket);
+      const bucketStat = await fs.promises.lstat(bucketPath).catch((error) => {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
         throw error;
-      }
-      if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) throw new Error("Antigravity 数据目录不安全");
-      const homeReal = await fs.promises.realpath(home);
-      const pending: Array<{ target: string; directory: boolean }> = [];
-      for (const [bucket, name] of [["brain", id], ["annotations", `${id}.pbtxt`]] as const) {
-        assertSafeSessionId(id, "Antigravity");
-        const bucketPath = path.join(home, bucket);
-        const bucketStat = await fs.promises.lstat(bucketPath).catch(() => undefined);
-        if (!bucketStat) continue;
-        if (bucketStat.isSymbolicLink() || !bucketStat.isDirectory()) throw new Error("Antigravity 子目录不安全");
-        const bucketReal = await fs.promises.realpath(bucketPath);
-        if (bucketReal !== path.join(homeReal, bucket)) continue;
-        const target = path.join(bucketPath, name);
-        const targetStat = await fs.promises.lstat(target).catch(() => undefined);
-        if (!targetStat) continue;
-        if (targetStat.isSymbolicLink()) throw new Error("拒绝删除软链形式的 Antigravity 残留");
-        const targetReal = await fs.promises.realpath(target);
-        const relative = path.relative(bucketReal, targetReal);
-        if (relative !== name) throw new Error("Antigravity 残留路径越界");
-        const expectedDirectory = bucket === "brain";
-        if (targetStat.isDirectory() !== expectedDirectory) throw new Error("Antigravity 残留类型异常");
-        pending.push({ target, directory: expectedDirectory });
-      }
-      for (const item of pending) {
+      });
+      if (!bucketStat) continue;
+      if (bucketStat.isSymbolicLink() || !bucketStat.isDirectory()) throw new Error("Antigravity 子目录不安全");
+      const bucketReal = await fs.promises.realpath(bucketPath);
+      if (bucketReal !== path.join(validatedHomeReal, bucket)) throw new Error("拒绝越界删除 Antigravity 磁盘残留");
+      const target = path.join(bucketPath, name);
+      const targetStat = await fs.promises.lstat(target).catch((error) => {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!targetStat) continue;
+      if (targetStat.isSymbolicLink()) throw new Error("拒绝删除软链形式的 Antigravity 残留");
+      const targetReal = await fs.promises.realpath(target);
+      const relative = path.relative(bucketReal, targetReal);
+      if (relative !== name) throw new Error("Antigravity 残留路径越界");
+      const expectedDirectory = bucket === "brain";
+      if (targetStat.isDirectory() !== expectedDirectory) throw new Error("Antigravity 残留类型异常");
+      pending.push({ target, directory: expectedDirectory });
+    }
+    for (const item of pending) {
+      try {
         if (item.directory) await fs.promises.rm(item.target, { recursive: true, force: false });
         else await fs.promises.unlink(item.target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
       }
-      for (const [bucket, name] of [["brain", id], ["annotations", `${id}.pbtxt`]] as const) {
-        if (await fs.promises.lstat(path.join(home, bucket, name)).catch(() => undefined)) {
-          throw new Error("Antigravity 删除后仍有残留");
-        }
+    }
+    for (const [bucket, name] of [["brain", id], ["annotations", `${id}.pbtxt`]] as const) {
+      const residual = await fs.promises.lstat(path.join(home, bucket, name)).catch((error) => {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (residual) {
+        throw new Error("Antigravity 删除后仍有残留");
       }
-    } catch (error) {
-      throw error;
     }
   };
   const binary = resolveBinary("agy", runtime.env);
 
+  const validateCleanupRoots = async (): Promise<string | undefined> => {
+    if (!home) return undefined;
+    const homeStat = await fs.promises.lstat(home).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!homeStat) return undefined;
+    if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) throw new Error("Antigravity 数据目录不安全");
+    const homeReal = await fs.promises.realpath(home);
+    for (const bucket of ["brain", "annotations", "conversations"]) {
+      const bucketPath = path.join(home, bucket);
+      const bucketStat = await fs.promises.lstat(bucketPath).catch((error) => {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!bucketStat) continue;
+      if (bucketStat.isSymbolicLink() || !bucketStat.isDirectory()) throw new Error("Antigravity 子目录不安全");
+      if ((await fs.promises.realpath(bucketPath)) !== path.join(homeReal, bucket)) throw new Error("拒绝越界删除 Antigravity 磁盘残留");
+    }
+    return homeReal;
+  };
+
   for (let offset = 0; offset < dbIds.length; offset += 25) {
     const batch = dbIds.slice(offset, offset + 25);
+    let validatedHomeReal: string | undefined;
+    try {
+      validatedHomeReal = await validateCleanupRoots();
+    } catch (error) {
+      failedIds.push(...batch.map((id) => ({ id, error: safeError(error, "Antigravity 根目录不安全") })));
+      continue;
+    }
     try {
       await invokeCommand(
         runtimeCommandRunner(runtime),
@@ -415,15 +471,7 @@ async function deleteAntigravitySessions(
         ["conversations", "clean", "--yes", ...batch],
         { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
       );
-      for (const id of batch) {
-        try {
-          await cleanupDbResidue(id);
-          succeededIds.push(id);
-        } catch (error) {
-          failedIds.push({ id, error: safeError(error, "数据库残留清理失败") });
-        }
-      }
-    } catch (error) {
+    } catch {
       for (const id of batch) {
         try {
           await invokeCommand(
@@ -432,12 +480,30 @@ async function deleteAntigravitySessions(
             ["conversations", "clean", "--yes", id],
             { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
           );
-          await cleanupDbResidue(id);
-          succeededIds.push(id);
         } catch (itemError) {
           failedIds.push({ id, error: safeError(itemError, "Antigravity 删除失败") });
+          continue;
+        }
+        try {
+          await cleanupDbResidue(id, validatedHomeReal);
+          succeededIds.push(id);
+        } catch (itemError) {
+          failedIds.push({ id, error: safeError(itemError, "数据库残留清理失败") });
         }
       }
+      continue;
+    }
+    const results = await mapWithConcurrency(batch, 12, async (id) => {
+      try {
+        await cleanupDbResidue(id, validatedHomeReal);
+        return { id, ok: true as const };
+      } catch (error) {
+        return { id, ok: false as const, error: safeError(error, "数据库残留清理失败") };
+      }
+    });
+    for (const result of results) {
+      if (result.ok) succeededIds.push(result.id);
+      else failedIds.push({ id: result.id, error: result.error });
     }
   }
   return { succeededIds, failedIds };
@@ -495,6 +561,7 @@ export const antigravityAdapter: CliSessionAdapter = {
   async scan(ctx) {
     const home = ctx.paths.antigravityHome;
     const dbFile = path.join(home, "conversation_summaries.db");
+    const directoryIndexPromise = readDirectoryIndex(home);
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
     let rows: AntigravityRow[] = [];
     let indexReadable = false;
@@ -545,9 +612,11 @@ export const antigravityAdapter: CliSessionAdapter = {
     const indexedIds = new Set(
       rows
         .map((row) => stringValue(row.conversation_id))
-        .filter((id): id is string => Boolean(id)),
+        .filter((id): id is string => Boolean(id))
+        .map((id) => id.toLowerCase()),
     );
-    const sessions = await mapWithConcurrency(rows, 8, async (row): Promise<CliSession | undefined> => {
+    const directoryIndex = await directoryIndexPromise;
+    const sessions = await mapWithConcurrency(rows, 16, async (row): Promise<CliSession | undefined> => {
       const id = stringValue(row.conversation_id);
       if (!id) {
         return undefined;
@@ -560,14 +629,14 @@ export const antigravityAdapter: CliSessionAdapter = {
       const transcript = path.join(
         home,
         "brain",
-        id,
+        directoryIndex.brainDirs.get(id.toLowerCase()) ?? id,
         ".system_generated",
         "logs",
         "transcript.jsonl",
       );
       const stepCount = numberValue(row.step_count);
       const titleHelper =
-        stepCount === 2 && (await hasTitleMarker(transcript));
+        stepCount === 2 && directoryIndex.brainDirs.has(id.toLowerCase()) && (await hasTitleMarker(transcript));
       let category: CliSession["category"];
       if (native) {
         category = "native_subagent";
@@ -582,8 +651,17 @@ export const antigravityAdapter: CliSessionAdapter = {
         category = "standalone_cli";
       }
 
-      const conversationBytes =
-        await antigravitySessionBytes(home, id);
+      const indexedFiles = directoryIndex.conversationFilesById.get(id.toLowerCase()) ?? [];
+      const fileSizes = await Promise.all(indexedFiles.map((file) => fileBytes(file)));
+      const brainDir = directoryIndex.brainDirs.get(id.toLowerCase());
+      const brainBytes = brainDir
+        ? await dirBytes(path.join(home, "brain", brainDir))
+        : 0;
+      const annotationId = directoryIndex.annotationFiles.get(id.toLowerCase());
+      const annotationBytes = annotationId
+        ? await fileBytes(path.join(home, "annotations", `${annotationId}.pbtxt`))
+        : 0;
+      const conversationBytes = fileSizes.reduce((sum, value) => sum + value, 0) + brainBytes + annotationBytes;
       const status = stringValue(row.status);
       const notFullyIdle =
         row.not_fully_idle === 1 ||
@@ -617,6 +695,6 @@ export const antigravityAdapter: CliSessionAdapter = {
         metadata,
       } as CliSession;
     }).then((mapped) => mapped.filter((session): session is CliSession => Boolean(session)));
-    return [...sessions, ...(dbExists && indexReadable ? await orphanDiskRows(home, indexedIds) : [])];
+    return [...sessions, ...(dbExists && indexReadable ? await orphanDiskRows(home, directoryIndex, indexedIds) : [])];
   },
 };
