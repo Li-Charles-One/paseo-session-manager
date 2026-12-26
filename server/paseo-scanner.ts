@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import {
+  hasColumn,
+  readProjectedRows,
   readRowsIfTable,
   sqliteFileBytes,
   withSqliteReadOnly,
@@ -14,15 +16,15 @@ import {
 import type { ScanPaths } from "./adapters/types";
 import {
   normalizeTimestampToIso,
-  sanitizeMetadata,
 } from "./adapters/types";
+import { mapWithConcurrency } from "./concurrency";
 import type { PaseoAgent } from "../shared/session-contracts";
 
 export interface PaseoRootTreeScan {
   rootAgentId: string;
   title?: string;
   updatedAt?: string;
-  agents: PaseoAgent[];
+  agentIds: string[];
   archivedChildCount: number;
   activeChildCount: number;
   cliBytes: number;
@@ -34,6 +36,9 @@ export interface PaseoScanResult {
   dbBytes: number;
   warnings: string[];
   processes: ProcessInfo[];
+  agentByProviderSession?: Map<string, PaseoAgent>;
+  rootAgentIdByAgentId?: Map<string, string>;
+  rootAgentById?: Map<string, string>;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -51,6 +56,14 @@ interface ProjectContext {
   name?: string;
   path?: string;
 }
+
+interface ContextIndexes<T extends { id?: string; path?: string }> {
+  byId: Map<string, T>;
+  byPath: T[];
+}
+
+type WorkspaceIndexes = ContextIndexes<WorkspaceContext>;
+type ProjectIndexes = ContextIndexes<ProjectContext>;
 
 interface PaseoDbRow extends Record<string, SQLOutputValue> {}
 interface SubscriptionRow extends PaseoDbRow {}
@@ -89,13 +102,17 @@ async function walkJson(dir: string, output: string[] = []): Promise<string[]> {
     return output;
   }
 
-  for (const entry of entries) {
-    const file = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await walkJson(file, output);
-    } else if (entry.isFile() && entry.name.endsWith(".json")) {
-      output.push(file);
-    }
+  const nested = await Promise.all(
+    entries.map(async (entry) => {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        return walkJson(file);
+      }
+      return entry.isFile() && entry.name.endsWith(".json") ? [file] : [];
+    }),
+  );
+  for (const files of nested) {
+    output.push(...files);
   }
   return output;
 }
@@ -164,10 +181,10 @@ async function loadWorkspaceContext(
   workspaces: WorkspaceContext[];
   projects: ProjectContext[];
 }> {
-  const projectsJson = await readJson(path.join(paseoHome, "projects", "projects.json"));
-  const workspacesJson = await readJson(
-    path.join(paseoHome, "projects", "workspaces.v2.json"),
-  );
+  const [projectsJson, workspacesJson] = await Promise.all([
+    readJson(path.join(paseoHome, "projects", "projects.json")),
+    readJson(path.join(paseoHome, "projects", "workspaces.v2.json")),
+  ]);
   const workspaces = collectRecords(workspacesJson)
     .map(contextFromRecord)
     .filter((value): value is WorkspaceContext => Boolean(value));
@@ -177,35 +194,46 @@ async function loadWorkspaceContext(
   return { workspaces, projects };
 }
 
+function contextIndexes<T extends { id?: string; path?: string }>(
+  contexts: T[],
+): ContextIndexes<T> {
+  const byId = new Map<string, T>();
+  for (const context of contexts) {
+    if (context.id && !byId.has(context.id)) {
+      byId.set(context.id, context);
+    }
+  }
+  return {
+    byId,
+    byPath: [...contexts]
+      .filter((context) => context.path)
+      .sort((left, right) => (right.path?.length ?? 0) - (left.path?.length ?? 0)),
+  };
+}
+
 function chooseWorkspace(
   agent: JsonRecord,
-  contexts: WorkspaceContext[],
+  contexts: WorkspaceIndexes,
 ): WorkspaceContext | undefined {
   const workspaceId = asString(readField(agent, "workspaceId", "workspace_id"));
   const cwd = asString(readField(agent, "cwd", "directory", "worktree"));
   return (
-    contexts.find((context) => context.id && context.id === workspaceId) ??
-    contexts
-      .filter((context) => context.path && cwd)
-      .sort((left, right) => (right.path?.length ?? 0) - (left.path?.length ?? 0))
-      .find((context) => cwd?.startsWith(context.path ?? ""))
+    (workspaceId ? contexts.byId.get(workspaceId) : undefined) ??
+    contexts.byPath.find((context) => cwd?.startsWith(context.path ?? ""))
   );
 }
 
 function chooseProject(
   agent: JsonRecord,
   workspace: WorkspaceContext | undefined,
-  projects: ProjectContext[],
+  projects: ProjectIndexes,
 ): ProjectContext | undefined {
   const projectId =
     asString(readField(agent, "projectId", "project_id")) ?? workspace?.projectId;
   const cwd = asString(readField(agent, "cwd", "directory", "worktree"));
   return (
-    projects.find((project) => project.id && project.id === projectId) ??
-    projects
-      .filter((project) => project.path && cwd)
-      .sort((left, right) => (right.path?.length ?? 0) - (left.path?.length ?? 0))
-      .find((project) => cwd?.startsWith(project.path ?? ""))
+    (projectId ? projects.byId.get(projectId) : undefined) ??
+    projects.byPath.find((project) => cwd?.startsWith(project.path ?? ""))
   );
 }
 
@@ -261,74 +289,71 @@ function isActiveAgent(agent: PaseoAgent): boolean {
   );
 }
 
-function subscriptionMatchesAgent(row: SubscriptionRow, agentId: string): boolean {
-  const subscriber = asString(
-    readField(row, "subscriber_agent_id", "subscriberAgentId", "agent_id"),
-  );
-  if (subscriber) {
-    return subscriber === agentId;
-  }
-  return (
-    asString(
-      readField(row, "target_agent_id", "targetAgentId", "waiting_on_agent_id"),
-    ) === agentId
-  );
-}
-
-export async function scanPaseo(
+export async function scanPaseoCore(
   paths: ScanPaths,
-  listProcesses?: ListProcesses,
 ): Promise<PaseoScanResult> {
   const warnings: string[] = [];
   const agents: PaseoAgent[] = [];
   const contexts = await loadWorkspaceContext(paths.paseoHome);
+  const workspaceContext = contextIndexes(contexts.workspaces);
+  const projectContext = contextIndexes(contexts.projects);
   const agentDir = path.join(paths.paseoHome, "agents");
-
-  for (const file of await walkJson(agentDir)) {
-    const rawValue = await readJson(file);
+  const agentFiles = await walkJson(agentDir);
+  const scannedAgents = await mapWithConcurrency(agentFiles, 16, async (file) => {
+    const [rawValue, stat] = await Promise.all([
+      readJson(file),
+      fs.promises.stat(file).catch(() => undefined),
+    ]);
     const raw = asRecord(rawValue);
     if (!raw || typeof raw.id !== "string") {
-      warnings.push(`无法读取 Agent 文件 ${file}`);
-      continue;
+      return { file, agent: undefined };
     }
 
-    const workspace = chooseWorkspace(raw, contexts.workspaces);
-    const project = chooseProject(raw, workspace, contexts.projects);
+    const workspace = chooseWorkspace(raw, workspaceContext);
+    const project = chooseProject(raw, workspace, projectContext);
     const cwd = asString(readField(raw, "cwd", "directory", "worktree"));
     const provider = asString(readField(raw, "provider", "cliProvider", "cli_provider"));
-    const stat = await fs.promises.stat(file).catch(() => undefined);
     const workspaceId =
       asString(readField(raw, "workspaceId", "workspace_id")) ?? workspace?.id;
-    agents.push({
-      id: raw.id,
-      provider,
-      cwd,
-      workspaceId,
-      workspaceName:
-        asString(readField(raw, "workspaceName", "workspace_name")) ?? workspace?.name,
-      branch: asString(readField(raw, "branch", "branchName")) ?? workspace?.branch,
-      projectName:
-        asString(readField(raw, "projectName", "project_name")) ?? project?.name,
-      projectId:
-        asString(readField(raw, "projectId", "project_id")) ?? project?.id,
-      title: asString(readField(raw, "title", "name")),
-      createdAt: normalizeTimestampToIso(raw.createdAt ?? raw.created_at),
-      updatedAt: normalizeTimestampToIso(raw.updatedAt ?? raw.updated_at),
-      lastActivityAt: normalizeTimestampToIso(
-        raw.lastActivityAt ?? raw.last_activity_at,
-      ),
-      archivedAt: normalizeTimestampToIso(raw.archivedAt ?? raw.archived_at),
-      lastStatus: asString(readField(raw, "lastStatus", "last_status", "status")),
-      parentAgentId: extractParentAgentId(raw),
-      cliSessionId: cliId(raw),
-      waitingOnCount: 0,
-      nativeSubagentCount: 0,
-      children: [],
-      protected: false,
-      protectionReasons: [],
-      bytes: stat?.size ?? 0,
-      raw: sanitizeMetadata(raw),
-    });
+    return {
+      file,
+      agent: {
+        id: raw.id,
+        provider,
+        cwd,
+        workspaceId,
+        workspaceName:
+          asString(readField(raw, "workspaceName", "workspace_name")) ?? workspace?.name,
+        branch: asString(readField(raw, "branch", "branchName")) ?? workspace?.branch,
+        projectName:
+          asString(readField(raw, "projectName", "project_name")) ?? project?.name,
+        projectId:
+          asString(readField(raw, "projectId", "project_id")) ?? project?.id,
+        title: asString(readField(raw, "title", "name")),
+        createdAt: normalizeTimestampToIso(raw.createdAt ?? raw.created_at),
+        updatedAt: normalizeTimestampToIso(raw.updatedAt ?? raw.updated_at),
+        lastActivityAt: normalizeTimestampToIso(
+          raw.lastActivityAt ?? raw.last_activity_at,
+        ),
+        archivedAt: normalizeTimestampToIso(raw.archivedAt ?? raw.archived_at),
+        lastStatus: asString(readField(raw, "lastStatus", "last_status", "status")),
+        parentAgentId: extractParentAgentId(raw),
+        cliSessionId: cliId(raw),
+        waitingOnCount: 0,
+        nativeSubagentCount: 0,
+        children: [],
+        protected: false,
+        protectionReasons: [],
+        bytes: stat?.size ?? 0,
+      } satisfies PaseoAgent,
+    };
+  });
+  for (const result of scannedAgents) {
+    if (result.agent) {
+      agents.push(result.agent);
+    } else {
+      warnings.push(`无法读取 Agent 文件 ${result.file}`);
+    }
   }
 
   const dbFile = path.join(paths.paseoHome, "paseo.db");
@@ -338,15 +363,21 @@ export async function scanPaseo(
   if (await fs.promises.stat(dbFile).catch(() => undefined)) {
     try {
       await withSqliteReadOnly(dbFile, (db) => {
-        const timelineRows = readRowsIfTable<PaseoDbRow>(
-          db,
-          "timeline_scopes",
-          "SELECT agent_id, subagent_id FROM timeline_scopes WHERE subagent_id IS NOT NULL",
-        );
-        for (const row of timelineRows) {
-          const agentId = asString(row.agent_id);
-          if (agentId) {
-            nativeByAgent.set(agentId, (nativeByAgent.get(agentId) ?? 0) + 1);
+        if (
+          hasColumn(db, "timeline_scopes", "agent_id") &&
+          hasColumn(db, "timeline_scopes", "subagent_id")
+        ) {
+          const timelineRows = readProjectedRows<PaseoDbRow>(
+            db,
+            "timeline_scopes",
+            ["agent_id", "subagent_id"],
+            "subagent_id IS NOT NULL",
+          );
+          for (const row of timelineRows) {
+            const agentId = asString(row.agent_id);
+            if (agentId) {
+              nativeByAgent.set(agentId, (nativeByAgent.get(agentId) ?? 0) + 1);
+            }
           }
         }
 
@@ -355,12 +386,16 @@ export async function scanPaseo(
           "agent_subscriptions",
           "SELECT * FROM agent_subscriptions",
         );
-        for (const agent of agents) {
-          const count = subscriptionRows.filter((row) =>
-            subscriptionMatchesAgent(row, agent.id),
-          ).length;
-          if (count > 0) {
-            waitingByAgent.set(agent.id, count);
+        for (const row of subscriptionRows) {
+          const subscriber = asString(
+            readField(row, "subscriber_agent_id", "subscriberAgentId", "agent_id"),
+          );
+          const target = asString(
+            readField(row, "target_agent_id", "targetAgentId", "waiting_on_agent_id"),
+          );
+          const agentId = subscriber ?? target;
+          if (agentId) {
+            waitingByAgent.set(agentId, (waitingByAgent.get(agentId) ?? 0) + 1);
           }
         }
       });
@@ -410,7 +445,7 @@ export async function scanPaseo(
       rootAgentId: root.id,
       title: root.title,
       updatedAt: root.updatedAt ?? root.lastActivityAt,
-      agents: list,
+      agentIds: list.map((agent) => agent.id),
       archivedChildCount: list.slice(1).filter((agent) => Boolean(agent.archivedAt)).length,
       activeChildCount: list.slice(1).filter((agent) => isActiveAgent(agent)).length,
       cliBytes: 0,
@@ -430,8 +465,50 @@ export async function scanPaseo(
       (Date.parse(left.updatedAt ?? "") || 0),
   );
 
-  const processes = await inspectProcesses(listProcesses, warnings);
-  return { agents, rootTrees, dbBytes, warnings, processes };
+  const agentByProviderSession = new Map<string, PaseoAgent>();
+  const rootAgentIdByAgentId = new Map<string, string>();
+  for (const tree of rootTrees) {
+    for (const agentId of tree.agentIds) {
+      rootAgentIdByAgentId.set(agentId, tree.rootAgentId);
+    }
+  }
+  for (const agent of agents) {
+    if (!agent.provider || !agent.cliSessionId) {
+      continue;
+    }
+    const key = `${agent.provider}:${agent.cliSessionId}`;
+    const current = agentByProviderSession.get(key);
+    if (
+      !current ||
+      !isActiveAgent(current) && isActiveAgent(agent)
+    ) {
+      agentByProviderSession.set(key, agent);
+    }
+  }
+  return {
+    agents,
+    rootTrees,
+    dbBytes,
+    warnings,
+    processes: [],
+    agentByProviderSession,
+    rootAgentIdByAgentId,
+    rootAgentById: rootAgentIdByAgentId,
+  };
+}
+
+export async function scanPaseo(
+  paths: ScanPaths,
+  listProcesses?: ListProcesses,
+): Promise<PaseoScanResult> {
+  const warnings: string[] = [];
+  const [result, processes] = await Promise.all([
+    scanPaseoCore(paths),
+    inspectProcesses(listProcesses, warnings),
+  ]);
+  result.warnings.push(...warnings);
+  result.processes = processes;
+  return result;
 }
 
 export { cliId as extractCliSessionId };

@@ -93,7 +93,6 @@ function createCodexDatabase(paths: FixturePaths): void {
       title TEXT,
       cwd TEXT,
       model TEXT,
-      step_count INTEGER,
       tokens_used INTEGER
     );
     CREATE TABLE thread_spawn_edges (
@@ -105,7 +104,7 @@ function createCodexDatabase(paths: FixturePaths): void {
   const rollout = path.join(paths.codexHome, "archived.jsonl");
   fs.writeFileSync(rollout, "archived rollout");
   const insert = database.prepare(
-    "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   insert.run(
     "11111111-1111-1111-1111-111111111111",
@@ -119,7 +118,6 @@ function createCodexDatabase(paths: FixturePaths): void {
     "/work",
     "gpt",
     1,
-    1,
   );
   insert.run(
     "22222222-2222-2222-2222-222222222222",
@@ -132,7 +130,6 @@ function createCodexDatabase(paths: FixturePaths): void {
     "Active",
     "/work",
     "gpt",
-    1,
     1,
   );
   database.close();
@@ -217,7 +214,7 @@ function snapshot(
     const treeAgents = agents.filter((agent) => rootAgentId(agent) === rootId);
     return {
       rootAgentId: rootId,
-      agents: treeAgents,
+      agentIds: treeAgents.map((agent) => agent.id),
       archivedChildCount: treeAgents.slice(1).filter((agent) => Boolean(agent.archivedAt)).length,
       activeChildCount: treeAgents.slice(1).filter((agent) => !agent.archivedAt || agent.lastStatus === "running" || agent.lastStatus === "initializing").length,
       cliBytes: sessions.reduce((sum, item) => sum + item.bytes, 0),
@@ -1376,18 +1373,22 @@ async function invokeCommandForTest(
   await invokeCommand(runner, "noop", []);
 }
 
-test("index.server 装配全部 RPC、settings、钩子并可完整清理", () => {
+test("index.server 装配全部 RPC、settings、钩子并可触发懒加载", async () => {
   const handles: string[] = [];
   const hookCleanups: Array<() => void> = [];
+  const hookCallbacks: Array<() => Promise<void>> = [];
+  const handlers = new Map<string, (input: unknown, context?: unknown) => Promise<unknown>>();
   const server = {
     registerSettings: () => {
       handles.push("settings");
       return {};
     },
-    handle: (contract: { name: string }) => {
+    handle: (contract: { name: string }, handler: (input: unknown, context?: unknown) => Promise<unknown>) => {
       handles.push(contract.name);
+      handlers.set(contract.name, handler);
     },
-    addHook: () => {
+    addHook: (_name: string, callback: () => Promise<void>) => {
+      hookCallbacks.push(callback);
       const cleanup = () => {
         handles.push("hook-cleanup");
       };
@@ -1403,6 +1404,12 @@ test("index.server 装配全部 RPC、settings、钩子并可完整清理", () =
   assert.ok(handles.includes("session-manager.execute-cleanup"));
   assert.ok(handles.includes("session-manager.paseo-action"));
   assert.ok(handles.includes("session-manager.cli-action"));
+  const scanHandler = handlers.get("session-manager.scan");
+  assert.ok(scanHandler);
+  await scanHandler({ forceRefresh: true });
+  const firstHook = hookCallbacks[0];
+  assert.ok(firstHook);
+  await firstHook();
   cleanup();
   assert.equal(hookCleanups.length, 6);
   assert.equal(handles.filter((item) => item === "hook-cleanup").length, 6);

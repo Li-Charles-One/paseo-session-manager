@@ -91,7 +91,6 @@ export const PaseoAgentSchema = z.object({
   protected: z.boolean().default(false),
   protectionReasons: z.array(ProtectionReasonSchema).default([]),
   bytes: z.number().nonnegative().default(0),
-  raw: z.record(z.string(), z.unknown()).optional(),
 });
 export type PaseoAgent = z.infer<typeof PaseoAgentSchema>;
 
@@ -99,7 +98,7 @@ export const PaseoRootTreeSchema = z.object({
   rootAgentId: z.string(),
   title: z.string().optional(),
   updatedAt: IsoDate.optional(),
-  agents: z.array(PaseoAgentSchema),
+  agentIds: z.array(z.string()),
   archivedChildCount: z.number().int().nonnegative(),
   activeChildCount: z.number().int().nonnegative(),
   cliBytes: z.number().nonnegative(),

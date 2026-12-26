@@ -7,13 +7,9 @@ import {
   scanSessionsRpc,
   sessionManagerSettings,
 } from "./shared/session-contracts";
-import {
-  executeCleanup,
-  previewCleanup,
-  runCliSessionAction,
-  runPaseoSessionAction,
-} from "./server/cleanup-engine";
-import { invalidateScanCache, scanSessions } from "./server/scanner";
+
+type ScannerModule = typeof import("./server/scanner");
+type CleanupModule = typeof import("./server/cleanup-engine");
 
 type SessionManagerSettings = {
   cascadeDeleteCli: boolean;
@@ -26,6 +22,54 @@ const defaultSettings: SessionManagerSettings = {
   showSidebarBadge: true,
   includeJunkInOneClick: true,
 };
+
+let scannerModulePromise: Promise<ScannerModule> | undefined;
+let cleanupModulePromise: Promise<CleanupModule> | undefined;
+let scannerModule: ScannerModule | undefined;
+
+function loadScannerModule(): Promise<ScannerModule> {
+  if (!scannerModulePromise) {
+    scannerModulePromise = import("./server/scanner")
+      .then((module) => {
+        scannerModule = module;
+        return module;
+      })
+      .catch((error) => {
+        scannerModulePromise = undefined;
+        scannerModule = undefined;
+        throw error;
+      });
+  }
+  return scannerModulePromise;
+}
+
+function loadCleanupModule(): Promise<CleanupModule> {
+  if (!cleanupModulePromise) {
+    cleanupModulePromise = Promise.all([
+      import("./server/cleanup-engine"),
+      loadScannerModule(),
+    ])
+      .then(([cleanup]) => cleanup)
+      .catch((error) => {
+        cleanupModulePromise = undefined;
+        throw error;
+      });
+  }
+  return cleanupModulePromise;
+}
+
+function invalidateLoadedScanner(): void {
+  if (scannerModule) {
+    scannerModule.invalidateScanCache();
+    return;
+  }
+  if (!scannerModulePromise) {
+    return;
+  }
+  void scannerModulePromise
+    .then((scanner) => scanner.invalidateScanCache())
+    .catch(() => undefined);
+}
 
 export default function contribute(server: PluginServerContext): () => void {
   const settingsHandle = server.registerSettings(sessionManagerSettings);
@@ -61,29 +105,29 @@ export default function contribute(server: PluginServerContext): () => void {
     return settings;
   };
 
-  server.handle(scanSessionsRpc, (input) =>
-    scanSessions({ forceRefresh: input.forceRefresh }),
+  server.handle(scanSessionsRpc, async (input) =>
+    (await loadScannerModule()).scanSessions({ forceRefresh: input.forceRefresh }),
   );
   server.handle(previewCleanupRpc, async (input, context) =>
-    previewCleanup(input, {
+    (await loadCleanupModule()).previewCleanup(input, {
       paseo: context.paseo,
       settings: await readSettings(),
     }),
   );
   server.handle(executeCleanupRpc, async (input, context) =>
-    executeCleanup(input, {
+    (await loadCleanupModule()).executeCleanup(input, {
       paseo: context.paseo,
       settings: await readSettings(),
     }),
   );
   server.handle(paseoSessionActionRpc, async (input, context) =>
-    runPaseoSessionAction(input, {
+    (await loadCleanupModule()).runPaseoSessionAction(input, {
       paseo: context.paseo,
       settings: await readSettings(),
     }),
   );
   server.handle(cliSessionActionRpc, async (input, context) =>
-    runCliSessionAction(input, {
+    (await loadCleanupModule()).runCliSessionAction(input, {
       paseo: context.paseo,
       settings: await readSettings(),
     }),
@@ -91,22 +135,22 @@ export default function contribute(server: PluginServerContext): () => void {
 
   const removeHooks = [
     server.addHook("agent.create.after", async () => {
-      invalidateScanCache();
+      invalidateLoadedScanner();
     }),
     server.addHook("agent.close.after", async () => {
-      invalidateScanCache();
+      invalidateLoadedScanner();
     }),
     server.addHook("agent.archive.after", async () => {
-      invalidateScanCache();
+      invalidateLoadedScanner();
     }),
     server.addHook("workspace.archive.after", async () => {
-      invalidateScanCache();
+      invalidateLoadedScanner();
     }),
     server.addHook("agent.turn.before", async () => {
-      invalidateScanCache();
+      invalidateLoadedScanner();
     }),
     server.addHook("agent.turn.after", async () => {
-      invalidateScanCache();
+      invalidateLoadedScanner();
     }),
   ];
   let cleaned = false;
@@ -122,6 +166,6 @@ export default function contribute(server: PluginServerContext): () => void {
     for (const removeHook of removeHooks) {
       removeHook();
     }
-    invalidateScanCache();
+    invalidateLoadedScanner();
   };
 }

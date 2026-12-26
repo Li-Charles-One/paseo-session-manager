@@ -34,6 +34,15 @@ import type {
   CliSessionAdapter,
   ScanPaths,
 } from "./adapters/types";
+import {
+  addSkipped,
+  cliKey,
+  makeSelection,
+  pruneNativeSubagentsWithoutSelectedParents,
+  summaryText,
+  toCliTargetItems,
+  toTargetItems,
+} from "./cleanup-selection";
 
 export type CleanupPreview = z.output<typeof CleanupPreviewSchema>;
 export type CleanupResult = z.output<typeof CleanupResultSchema>;
@@ -63,6 +72,7 @@ export interface CleanupEngineDeps {
   scan?: (options: ScanOptions) => Promise<SessionInventorySnapshot>;
   scanSessions?: (options: ScanOptions) => Promise<SessionInventorySnapshot>;
   clearCache?: () => void;
+  forceRefresh?: boolean;
 }
 
 let cleanupWriteTail: Promise<void> = Promise.resolve();
@@ -79,24 +89,6 @@ async function withCleanupWriteLock<T>(operation: () => Promise<T>): Promise<T> 
   } finally {
     release();
   }
-}
-
-interface MutableSelection {
-  paseo: Map<string, PaseoAgent>;
-  cli: Map<string, CliSession>;
-  skipped: Map<string, CleanupPreview["protectedSkipped"][number]>;
-}
-
-function cliKey(session: Pick<CliSession, "provider" | "id">): string {
-  return `${session.provider}:${session.id}`;
-}
-
-function selectedSkipKey(
-  kind: string,
-  id: string,
-  provider?: CliProviderId,
-): string {
-  return `${kind}:${provider ?? ""}:${id}`;
 }
 
 function mergePaths(paths: Partial<ScanPaths> | undefined): ScanPaths {
@@ -136,443 +128,18 @@ async function readSnapshot(
   return scanSessions(options);
 }
 
-function addSkipped(
-  selected: MutableSelection,
-  id: string,
-  kind: string,
-  reason: string,
-  provider: CliProviderId | undefined,
-  protectionReasons: CleanupPreview["protectedSkipped"][number]["protectionReasons"],
-): void {
-  const key = selectedSkipKey(kind, id, provider);
-  if (selected.skipped.has(key)) {
-    return;
-  }
-  selected.skipped.set(key, {
-    id,
-    kind,
-    provider,
-    reason,
-    protectionReasons,
-  });
-}
-
-function addPaseo(
-  selected: MutableSelection,
-  agent: PaseoAgent,
-  snapshot: SessionInventorySnapshot,
-  protection: ProtectionEvaluator,
-  includeLinkedCli: boolean,
-): boolean {
-  const result = protection.paseoAgent(agent);
-  if (result.protected) {
-    addSkipped(
-      selected,
-      agent.id,
-      "paseo_agent",
-      `已保护 Paseo 会话，原因是${result.reasonText}`,
-      undefined,
-      result.reasons,
-    );
-    if (includeLinkedCli) {
-      addProtectedCliForAgent(selected, agent, snapshot, protection);
-    }
-    return false;
-  }
-  selected.paseo.set(agent.id, agent);
-  return true;
-}
-
-function addProtectedCliForAgent(
-  selected: MutableSelection,
-  agent: PaseoAgent,
-  snapshot: SessionInventorySnapshot,
-  protection: ProtectionEvaluator,
-): void {
-  for (const session of cliSessionsForAgent(agent, snapshot)) {
-    const cliProtection = protection.cliSession(session);
-    if (cliProtection.protected) {
-      addSkipped(
-        selected,
-        session.id,
-        "cli_session",
-        `已保护 CLI 会话，原因是${cliProtection.reasonText}`,
-        session.provider,
-        cliProtection.reasons,
-      );
-    }
-  }
-}
-
-function addCli(
-  selected: MutableSelection,
-  session: CliSession,
-  snapshot: SessionInventorySnapshot,
-  protection: ProtectionEvaluator,
-): boolean {
-  const result = protection.cliSession(session);
-  if (result.protected) {
-    addSkipped(
-      selected,
-      session.id,
-      "cli_session",
-      `已保护 CLI 会话，原因是${result.reasonText}`,
-      session.provider,
-      result.reasons,
-    );
-    return false;
-  }
-  selected.cli.set(cliKey(session), session);
-  return true;
-}
-
-function cliSessionsForAgent(
-  agent: PaseoAgent,
-  snapshot: SessionInventorySnapshot,
-): CliSession[] {
-  return snapshot.cliSessions.filter(
-    (session) =>
-      session.paseoAgentId === agent.id ||
-      (agent.provider === session.provider && agent.cliSessionId === session.id),
-  );
-}
-
-function nativeDescendants(
-  roots: CliSession[],
-  snapshot: SessionInventorySnapshot,
-): CliSession[] {
-  const result: CliSession[] = [];
-  const seen = new Set<string>();
-  const pending = [...roots];
-  while (pending.length > 0) {
-    const parent = pending.shift();
-    if (!parent) {
-      continue;
-    }
-    for (const child of snapshot.cliSessions) {
-      if (
-        child.provider !== parent.provider ||
-        child.parentCliSessionId !== parent.id ||
-        child.category !== "native_subagent"
-      ) {
-        continue;
-      }
-      const key = cliKey(child);
-      if (seen.has(key)) {
-        continue;
-      }
-      seen.add(key);
-      result.push(child);
-      pending.push(child);
-    }
-  }
-  return result;
-}
-
-function cascadeForAgents(
-  selected: MutableSelection,
-  agents: PaseoAgent[],
-  snapshot: SessionInventorySnapshot,
-  protection: ProtectionEvaluator,
-  includeNativeSubagents: boolean,
-): void {
-  for (const agent of agents) {
-    const direct = cliSessionsForAgent(agent, snapshot);
-    for (const session of direct) {
-      if (!includeNativeSubagents && session.category === "native_subagent") {
-        continue;
-      }
-      addCli(selected, session, snapshot, protection);
-    }
-    if (includeNativeSubagents) {
-      for (const child of nativeDescendants(direct, snapshot)) {
-        addCli(selected, child, snapshot, protection);
-      }
-    }
-  }
-}
-
-function pruneNativeSubagentsWithoutSelectedParents(
-  selected: MutableSelection,
-  snapshot: SessionInventorySnapshot,
-): void {
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const session of [...selected.cli.values()]) {
-      if (session.category !== "native_subagent" || !session.parentCliSessionId) {
-        continue;
-      }
-      const parent = snapshot.cliSessions.find(
-        (candidate) =>
-          candidate.provider === session.provider &&
-          candidate.id === session.parentCliSessionId,
-      );
-      if (parent && !selected.cli.has(cliKey(parent))) {
-        selected.cli.delete(cliKey(session));
-        addSkipped(
-          selected,
-          session.id,
-          "cli_session",
-          "原生子会话的父 CLI 未纳入本次清理，已跳过删除",
-          session.provider,
-          [],
-        );
-        changed = true;
-      }
-    }
-  }
-}
-
-function makeSelection(
-  request: CleanupRequest,
-  snapshot: SessionInventorySnapshot,
-  deps: CleanupEngineDeps,
-): { selected: MutableSelection; warnings: string[] } {
-  const selected: MutableSelection = {
-    paseo: new Map(),
-    cli: new Map(),
-    skipped: new Map(),
-  };
-  const warnings: string[] = [];
-  const protection = createProtectionEvaluator(snapshot, {
-    callerEnv: deps.callerEnv,
-  });
-  const archivedAgents = snapshot.paseoAgents.filter((agent) => Boolean(agent.archivedAt));
-  const junk = snapshot.cliSessions.filter(
-    (session) =>
-      session.category === "empty_shell" ||
-      session.category === "title_helper",
-  );
-  const ghostCount = snapshot.cliSessions.filter(
-    (session) => session.category === "ghost_record",
-  ).length;
-  if (
-    ghostCount > 0 &&
-    (request.preset === "cli_junk" || request.preset === "all_cleanable")
-  ) {
-    warnings.push(
-      `已跳过 ${ghostCount} 条仅剩索引记录、无本地文件的 Codex 历史条目（官方 CLI 暂不支持自动移除）`,
-    );
-  }
-
-  if (request.preset === "archived_paseo") {
-    const selectedAgents = archivedAgents.filter((agent) =>
-      addPaseo(selected, agent, snapshot, protection, request.cascadeDeleteCli),
-    );
-    if (request.cascadeDeleteCli) {
-      cascadeForAgents(
-        selected,
-        selectedAgents,
-        snapshot,
-        protection,
-        request.includeNativeSubagents,
-      );
-    }
-  } else if (request.preset === "cli_junk") {
-    for (const session of junk) {
-      addCli(selected, session, snapshot, protection);
-    }
-  } else if (request.preset === "all_cleanable") {
-    const selectedAgents = archivedAgents.filter((agent) =>
-      addPaseo(selected, agent, snapshot, protection, request.cascadeDeleteCli),
-    );
-    if (request.cascadeDeleteCli) {
-      cascadeForAgents(
-        selected,
-        selectedAgents,
-        snapshot,
-        protection,
-        request.includeNativeSubagents,
-      );
-    }
-    if (deps.settings?.includeJunkInOneClick !== false) {
-      for (const session of junk) {
-        addCli(selected, session, snapshot, protection);
-      }
-    }
-    if (request.includeNativeSubagents) {
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const session of snapshot.cliSessions) {
-          if (
-            session.category !== "native_subagent" ||
-            session.paseoAgentId ||
-            selected.cli.has(cliKey(session))
-          ) {
-            continue;
-          }
-          const parent = session.parentCliSessionId
-            ? snapshot.cliSessions.find(
-                (candidate) =>
-                  candidate.provider === session.provider &&
-                  candidate.id === session.parentCliSessionId,
-              )
-            : undefined;
-          if (!parent || selected.cli.has(cliKey(parent))) {
-            const before = selected.cli.size;
-            addCli(selected, session, snapshot, protection);
-            changed ||= selected.cli.size !== before;
-          }
-        }
-      }
-    }
-  } else if (request.preset === "paseo_tree") {
-    const tree = snapshot.paseoRootTrees.find(
-      (candidate) => candidate.rootAgentId === request.rootAgentId,
-    );
-    if (!tree) {
-      warnings.push("未找到指定的 Paseo 根会话");
-    } else {
-      const selectedAgents: PaseoAgent[] = [];
-      for (const agent of tree.agents) {
-        if (!agent.archivedAt) {
-          const result = protection.paseoAgent(agent);
-          if (result.protected) {
-            addSkipped(
-              selected,
-              agent.id,
-              "paseo_agent",
-              `已保护 Paseo 会话，原因是${result.reasonText}`,
-              undefined,
-              result.reasons,
-            );
-              if (request.cascadeDeleteCli) {
-                addProtectedCliForAgent(selected, agent, snapshot, protection);
-              }
-          }
-          continue;
-        }
-        if (addPaseo(selected, agent, snapshot, protection, request.cascadeDeleteCli)) {
-          selectedAgents.push(agent);
-        }
-      }
-      if (request.cascadeDeleteCli) {
-        cascadeForAgents(
-          selected,
-          selectedAgents,
-          snapshot,
-          protection,
-          request.includeNativeSubagents,
-        );
-      }
-    }
-  } else {
-    const requestedAgentIds = new Set(request.paseoAgentIds ?? []);
-    const selectedAgents: PaseoAgent[] = [];
-    for (const agent of snapshot.paseoAgents) {
-      if (!requestedAgentIds.has(agent.id)) {
-        continue;
-      }
-      if (addPaseo(selected, agent, snapshot, protection, request.cascadeDeleteCli)) {
-        selectedAgents.push(agent);
-      }
-    }
-    for (const id of requestedAgentIds) {
-      if (!snapshot.paseoAgents.some((agent) => agent.id === id)) {
-        warnings.push(`未找到 Paseo 会话 ${id}`);
-      }
-    }
-    for (const target of request.cliTargets ?? []) {
-      const session = snapshot.cliSessions.find(
-        (candidate) =>
-          candidate.provider === target.provider && candidate.id === target.sessionId,
-      );
-      if (!session) {
-        warnings.push(`未找到 ${target.provider} CLI 会话 ${target.sessionId}`);
-        continue;
-      }
-      addCli(selected, session, snapshot, protection);
-    }
-    if (request.cascadeDeleteCli) {
-      cascadeForAgents(
-        selected,
-        selectedAgents,
-        snapshot,
-        protection,
-        request.includeNativeSubagents,
-      );
-    }
-  }
-
-  for (const session of [...selected.cli.values()]) {
-    const references = snapshot.paseoAgents.filter(
-      (agent) =>
-        agent.id === session.paseoAgentId ||
-        (agent.provider === session.provider && agent.cliSessionId === session.id),
-    );
-    if (
-      references.some((agent) => !selected.paseo.has(agent.id))
-    ) {
-      selected.cli.delete(cliKey(session));
-      addSkipped(
-        selected,
-        session.id,
-        "cli_session",
-        "该 CLI 会话仍被其他 Paseo 会话引用，已跳过联动删除",
-        session.provider,
-        [],
-      );
-    }
-  }
-  pruneNativeSubagentsWithoutSelectedParents(selected, snapshot);
-  return { selected, warnings };
-}
-
-function summaryText(
-  paseoCount: number,
-  cliCount: number,
-  bytes: number,
-  protectedCount: number,
-): string {
-  return (
-    `将彻底删除 ${paseoCount} 条 Paseo 归档会话和 ` +
-    `${cliCount} 条底层 CLI 会话，预计释放 ${formatBytes(bytes)} ` +
-    `（已自动保护 ${protectedCount} 条会话）`
-  );
-}
-
-function toTargetItems(
-  agents: PaseoAgent[],
-): CleanupPreview["paseoTargets"] {
-  return agents.map((agent) => ({
-    id: agent.id,
-    kind: "paseo_agent",
-    bytes: agent.bytes,
-    title: agent.title,
-    protected: false,
-    protectionReasons: [],
-  }));
-}
-
-function toCliTargetItems(
-  sessions: CliSession[],
-): CleanupPreview["cliTargets"] {
-  return sessions.map((session) => ({
-    id: session.id,
-    kind: "cli_session",
-    provider: session.provider,
-    bytes: session.bytes,
-    title: session.title,
-    category: session.category,
-    protected: false,
-    protectionReasons: [],
-  }));
-}
-
 export async function previewCleanup(
   request: CleanupRequest,
   deps: CleanupEngineDeps = {},
 ): Promise<CleanupPreview> {
-  const snapshot = await readSnapshot(deps, true);
+  const snapshot = await readSnapshot(deps, deps.forceRefresh === true);
   const { selected, warnings } = makeSelection(request, snapshot, deps);
   const paseoTargets = [...selected.paseo.values()];
   const cliTargets = [...selected.cli.values()];
   const estimatedReclaimBytes =
     paseoTargets.reduce((sum, agent) => sum + agent.bytes, 0) +
     cliTargets.reduce((sum, session) => sum + session.bytes, 0);
-  const result = {
+  return {
     preset: request.preset,
     cascadeDeleteCli: request.cascadeDeleteCli,
     summaryText: summaryText(
@@ -588,7 +155,6 @@ export async function previewCleanup(
     estimatedReclaimBytes,
     warnings,
   };
-  return CleanupPreviewSchema.parse(result);
 }
 
 function pushFailure(
@@ -639,72 +205,87 @@ function clearCache(deps: CleanupEngineDeps): void {
 
 function linkedToFailedPaseo(
   session: CliSession,
-  snapshots: SessionInventorySnapshot | SessionInventorySnapshot[],
-  failedPaseoIds: Set<string>,
+  failedCliKeys: Set<string>,
 ): boolean {
-  const snapshotList = Array.isArray(snapshots) ? snapshots : [snapshots];
-  if (session.paseoAgentId && failedPaseoIds.has(session.paseoAgentId)) {
-    return true;
-  }
-  const failedRoots = snapshotList.flatMap((snapshot) =>
-    snapshot.paseoAgents.flatMap((agent) =>
-      failedPaseoIds.has(agent.id) && agent.provider && agent.cliSessionId
-        ? [{ provider: agent.provider as CliProviderId, id: agent.cliSessionId }]
-        : [],
-    ),
-  );
-  const pending = [...failedRoots];
-  const visited = new Set<string>();
-  const cliSessions = snapshotList.flatMap((snapshot) => snapshot.cliSessions);
-  while (pending.length > 0) {
-    const parent = pending.shift();
-    if (!parent) {
-      continue;
-    }
-    const key = cliKey(parent);
-    if (visited.has(key)) {
-      continue;
-    }
-    visited.add(key);
-    if (parent.provider === session.provider && parent.id === session.id) {
-      return true;
-    }
-    for (const child of cliSessions) {
-      if (
-        child.provider === parent.provider &&
-        child.parentCliSessionId === parent.id
-      ) {
-        pending.push(child);
-      }
-    }
-  }
-  return false;
+  return failedCliKeys.has(cliKey(session));
 }
 
-function paseoReferencesForCli(
-  session: CliSession,
+function failedCliKeysForPaseo(
   snapshots: SessionInventorySnapshot[],
-): PaseoAgent[] {
-  const byId = new Map<string, PaseoAgent>();
+  failedPaseoIds: Set<string>,
+): Set<string> {
+  const failedCliKeys = new Set<string>();
+  const roots: string[] = [];
+  const children = new Map<string, CliSession[]>();
   for (const snapshot of snapshots) {
+    for (const session of snapshot.cliSessions) {
+      if (session.paseoAgentId && failedPaseoIds.has(session.paseoAgentId)) {
+        roots.push(cliKey(session));
+      }
+      if (session.parentCliSessionId) {
+        const parentKey = cliKey({ provider: session.provider, id: session.parentCliSessionId });
+        const descendants = children.get(parentKey) ?? [];
+        descendants.push(session);
+        children.set(parentKey, descendants);
+      }
+    }
     for (const agent of snapshot.paseoAgents) {
-      if (
-        agent.id === session.paseoAgentId ||
-        (agent.provider === session.provider && agent.cliSessionId === session.id)
-      ) {
-        byId.set(agent.id, agent);
+      if (failedPaseoIds.has(agent.id) && agent.provider && agent.cliSessionId) {
+        roots.push(
+          cliKey({ provider: agent.provider as CliProviderId, id: agent.cliSessionId }),
+        );
       }
     }
   }
-  return [...byId.values()];
+  let index = 0;
+  while (index < roots.length) {
+    const key = roots[index++];
+    if (failedCliKeys.has(key)) {
+      continue;
+    }
+    failedCliKeys.add(key);
+    roots.push(...(children.get(key) ?? []).map(cliKey));
+  }
+  return failedCliKeys;
+}
+
+function paseoReferenceIndex(
+  snapshots: SessionInventorySnapshot[],
+): {
+  byCliKey: Map<string, PaseoAgent[]>;
+  byAgentId: Map<string, PaseoAgent>;
+} {
+  const byCliKey = new Map<string, PaseoAgent[]>();
+  const byAgentId = new Map<string, PaseoAgent>();
+  for (const snapshot of snapshots) {
+    for (const agent of snapshot.paseoAgents) {
+      byAgentId.set(agent.id, agent);
+      if (!agent.provider || !agent.cliSessionId) {
+        continue;
+      }
+      const key = cliKey({ provider: agent.provider as CliProviderId, id: agent.cliSessionId });
+      const references = byCliKey.get(key) ?? [];
+      references.push(agent);
+      byCliKey.set(key, references);
+    }
+  }
+  return { byCliKey, byAgentId };
 }
 
 function hasUnresolvedPaseoReference(
   session: CliSession,
-  snapshots: SessionInventorySnapshot[],
   successfulPaseoIds: Set<string>,
+  referencesIndex: ReturnType<typeof paseoReferenceIndex>,
 ): boolean {
-  const references = paseoReferencesForCli(session, snapshots);
+  const references = [
+    ...(referencesIndex.byCliKey.get(cliKey(session)) ?? []),
+    ...(session.paseoAgentId && referencesIndex.byAgentId.has(session.paseoAgentId)
+      ? [referencesIndex.byAgentId.get(session.paseoAgentId) as PaseoAgent]
+      : []),
+  ].filter(
+    (agent, index, agents) =>
+      agents.findIndex((candidate) => candidate.id === agent.id) === index,
+  );
   if (
     session.paseoAgentId &&
     !references.some((agent) => agent.id === session.paseoAgentId)
@@ -764,30 +345,31 @@ async function executeCleanupUnlocked(
   const initialCliSessions = [...selected.cli.values()];
   if (initialCliSessions.length > 0) {
     const refreshed = await readSnapshot(deps, true);
-    const protectedSnapshot: SessionInventorySnapshot = {
-      ...refreshed,
-      paseoAgents: refreshed.paseoAgents.filter(
-        (agent) => !succeeded.some(
-          (item) => item.kind === "paseo_agent" && item.id === agent.id,
-        ),
-      ),
-    };
-    const refreshedProtection = createProtectionEvaluator(protectedSnapshot, {
-      callerEnv: deps.callerEnv,
-    });
+    const snapshotPair = [snapshot, refreshed];
     const successfulPaseoIds = new Set(
       succeeded
         .filter((item) => item.kind === "paseo_agent")
         .map((item) => item.id),
     );
-    const refreshedCandidates: CliSession[] = [];
+    const protectedSnapshot: SessionInventorySnapshot = {
+      ...refreshed,
+      paseoAgents: refreshed.paseoAgents.filter(
+        (agent) => !successfulPaseoIds.has(agent.id),
+      ),
+    };
+    const refreshedProtection = createProtectionEvaluator(protectedSnapshot, {
+      callerEnv: deps.callerEnv,
+    });
+    const refreshedByKey = new Map(
+      refreshed.cliSessions.map((candidate) => [cliKey(candidate), candidate]),
+    );
+    const failedCliKeys = failedCliKeysForPaseo(snapshotPair, failedPaseoIds);
+    const referencesIndex = paseoReferenceIndex(snapshotPair);
     for (const initialSession of initialCliSessions) {
-      const session = refreshed.cliSessions.find(
-        (candidate) =>
-          candidate.provider === initialSession.provider &&
-          candidate.id === initialSession.id,
-      );
+      const key = cliKey(initialSession);
+      const session = refreshedByKey.get(key);
       if (!session) {
+        selected.cli.delete(key);
         pushFailure(
           failed,
           initialSession.id,
@@ -797,9 +379,10 @@ async function executeCleanupUnlocked(
         );
         continue;
       }
+      selected.cli.set(key, session);
       const refreshedProtectionResult = refreshedProtection.cliSession(session);
       if (refreshedProtectionResult.protected) {
-        selected.cli.delete(cliKey(initialSession));
+        selected.cli.delete(key);
         addSkipped(
           selected,
           session.id,
@@ -810,8 +393,8 @@ async function executeCleanupUnlocked(
         );
         continue;
       }
-      if (linkedToFailedPaseo(session, [snapshot, refreshed], failedPaseoIds)) {
-        selected.cli.delete(cliKey(initialSession));
+      if (linkedToFailedPaseo(session, failedCliKeys)) {
+        selected.cli.delete(key);
         pushFailure(
           failed,
           session.id,
@@ -824,11 +407,11 @@ async function executeCleanupUnlocked(
       if (
         hasUnresolvedPaseoReference(
           session,
-          [snapshot, refreshed],
           successfulPaseoIds,
+          referencesIndex,
         )
       ) {
-        selected.cli.delete(cliKey(initialSession));
+        selected.cli.delete(key);
         addSkipped(
           selected,
           session.id,
@@ -839,13 +422,9 @@ async function executeCleanupUnlocked(
         );
         continue;
       }
-      refreshedCandidates.push({ ...session, bytes: initialSession.bytes });
     }
     pruneNativeSubagentsWithoutSelectedParents(selected, refreshed);
-    for (const session of refreshedCandidates) {
-      if (!selected.cli.has(cliKey(session))) {
-        continue;
-      }
+    for (const session of selected.cli.values()) {
       const group = byProvider.get(session.provider) ?? [];
       group.push(session);
       byProvider.set(session.provider, group);
@@ -908,33 +487,37 @@ async function executeCleanupUnlocked(
     }
   }
 
-  clearCache(deps);
+  const uniqueSkipped = new Map<string, CleanupResult["skipped"][number]>();
+  for (const item of [...selected.skipped.values(), ...skipped]) {
+    const key = `${item.kind}:${item.provider ?? ""}:${item.id}`;
+    if (!uniqueSkipped.has(key)) {
+      uniqueSkipped.set(key, item);
+    }
+  }
   const result = {
     executedAt: new Date().toISOString(),
     paseoDeletedCount,
     cliDeletedCount,
     succeeded,
     failed,
-    skipped: [...selected.skipped.values(), ...skipped].filter(
-      (item, index, items) =>
-        items.findIndex(
-          (candidate) =>
-            candidate.kind === item.kind &&
-            candidate.id === item.id &&
-            candidate.provider === item.provider,
-        ) === index,
-    ),
+    skipped: [...uniqueSkipped.values()],
     reclaimedBytes,
     warnings,
   };
-  return CleanupResultSchema.parse(result);
+  return result;
 }
 
 export function executeCleanup(
   request: CleanupRequest & { confirm?: boolean },
   deps: CleanupEngineDeps = {},
 ): Promise<CleanupResult> {
-  return withCleanupWriteLock(() => executeCleanupUnlocked(request, deps));
+  return withCleanupWriteLock(async () => {
+    try {
+      return await executeCleanupUnlocked(request, deps);
+    } finally {
+      clearCache(deps);
+    }
+  });
 }
 
 export interface PaseoSessionActionInput {
@@ -1048,7 +631,6 @@ async function runPaseoSessionActionUnlocked(
         },
       );
     }
-    clearCache(deps);
     return {
       ok: true,
       message: input.action === "stop" ? "Paseo 会话已停止" : "Paseo 会话已归档",
@@ -1076,7 +658,13 @@ export function runPaseoSessionAction(
   reclaimedBytes: number;
   error?: string;
 }> {
-  return withCleanupWriteLock(() => runPaseoSessionActionUnlocked(input, deps));
+  return withCleanupWriteLock(async () => {
+    try {
+      return await runPaseoSessionActionUnlocked(input, deps);
+    } finally {
+      clearCache(deps);
+    }
+  });
 }
 
 export interface CliSessionActionInput {
@@ -1177,7 +765,6 @@ async function runCliSessionActionUnlocked(
         return { ok: false, message: "Codex 适配器缺少归档操作", reclaimedBytes: 0 };
       }
       await operation(input.sessionId, runtimeFromDeps(deps));
-      clearCache(deps);
       return {
         ok: true,
         message:
@@ -1221,7 +808,6 @@ async function runCliSessionActionUnlocked(
       };
     }
     const reclaimedBytes = operation?.reclaimedBytes ?? 0;
-    clearCache(deps);
     return {
       ok: true,
       message: `Antigravity 会话已压缩，释放 ${formatBytes(reclaimedBytes)}`,
@@ -1246,5 +832,11 @@ export function runCliSessionAction(
   reclaimedBytes: number;
   error?: string;
 }> {
-  return withCleanupWriteLock(() => runCliSessionActionUnlocked(input, deps));
+  return withCleanupWriteLock(async () => {
+    try {
+      return await runCliSessionActionUnlocked(input, deps);
+    } finally {
+      clearCache(deps);
+    }
+  });
 }

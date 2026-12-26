@@ -13,7 +13,12 @@ import { normalizeTimestampToIso } from "../server/adapters/types";
 import { inspectProcesses } from "../server/process-inspector";
 import { extractCliSessionId } from "../server/paseo-scanner";
 import { scanSessions, clearScanCache } from "../server/scanner";
-import { hasTable, isBusyError, withSqliteReadOnly } from "../server/sqlite-ro";
+import {
+  hasTable,
+  isBusyError,
+  readProjectedRows,
+  withSqliteReadOnly,
+} from "../server/sqlite-ro";
 
 interface FixturePaths {
   paseoHome: string;
@@ -164,7 +169,6 @@ function addCodexFixtures(paths: FixturePaths): void {
         title TEXT,
         cwd TEXT,
         model TEXT,
-        step_count INTEGER,
         tokens_used INTEGER
       );
       CREATE TABLE thread_spawn_edges (
@@ -180,7 +184,7 @@ function addCodexFixtures(paths: FixturePaths): void {
   fs.writeFileSync(archivedRollout, "1234567890");
   fs.writeFileSync(childRollout, "12345678901234567890");
   fs.writeFileSync(reviewRollout, "review");
-  const insert = database.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const insert = database.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   insert.run(
     "codex-archived",
     archivedRollout,
@@ -192,7 +196,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Archived Codex",
     "/work",
     "gpt",
-    4,
     100,
   );
   insert.run(
@@ -206,7 +209,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Native child",
     "/work",
     "gpt",
-    2,
     20,
   );
   insert.run(
@@ -220,7 +222,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Active Codex",
     "/work",
     "gpt",
-    3,
     30,
   );
   const cleanRollout = path.join(paths.codexHome, "clean.jsonl");
@@ -238,7 +239,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Clean archived",
     "/work",
     "gpt",
-    1,
     10,
   );
   insert.run(
@@ -252,7 +252,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Clean native child",
     "/work",
     "gpt",
-    1,
     5,
   );
   insert.run(
@@ -266,7 +265,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Process Codex",
     "/work",
     "gpt",
-    1,
     10,
   );
   insert.run(
@@ -280,7 +278,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Review",
     "/work",
     "gpt",
-    2,
     20,
   );
   insert.run(
@@ -294,7 +291,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Ghost",
     "/work",
     "gpt",
-    1,
     2,
   );
   insert.run(
@@ -308,7 +304,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Cycle A",
     "/work",
     "gpt",
-    1,
     2,
   );
   insert.run(
@@ -322,7 +317,6 @@ function addCodexFixtures(paths: FixturePaths): void {
     "Cycle B",
     "/work",
     "gpt",
-    1,
     2,
   );
   database.close();
@@ -342,14 +336,13 @@ function addOpenCodeFixtures(paths: FixturePaths): void {
         time_created INTEGER,
         time_updated INTEGER,
         time_archived INTEGER,
-        step_count INTEGER,
         tokens_used INTEGER
       );
       CREATE TABLE project (id TEXT);
       CREATE TABLE worktree (id TEXT);
     `,
   );
-  const insert = database.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const insert = database.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   insert.run(
     "open-archived",
     "project-1",
@@ -360,7 +353,6 @@ function addOpenCodeFixtures(paths: FixturePaths): void {
     1700000000000,
     1700000100000,
     1700000200000,
-    4,
     50,
   );
   insert.run(
@@ -373,7 +365,6 @@ function addOpenCodeFixtures(paths: FixturePaths): void {
     1700000000000,
     1700000100000,
     null,
-    2,
     20,
   );
   database.prepare("INSERT INTO project VALUES (?)").run("project-1");
@@ -564,6 +555,7 @@ test("scans real INTEGER fixtures, protects six classes and de-duplicates reclai
     },
     listProcesses: () => absoluteProcessFixture,
   });
+  assert.equal(snapshot.warnings.length, 0);
 
   const archived = snapshot.cliSessions.find((session) => session.id === "codex-archived");
   const child = snapshot.cliSessions.find((session) => session.id === "codex-child");
@@ -639,7 +631,7 @@ test("uses cache and forceRefresh while preserving process input", async () => {
   };
   const first = await scanSessions({ paths, listProcesses });
   const second = await scanSessions({ paths, listProcesses: () => "  PID PPID ELAPSED RSS COMMAND\n" });
-  assert.equal(second, first);
+  assert.notEqual(second, first);
   assert.equal(processCalls, 1);
   const refreshed = await scanSessions({
     paths,
@@ -696,6 +688,49 @@ test("propagates malformed SQLite errors instead of treating a table as absent",
   });
   assert.equal(value, "ok");
   assert.equal(callbackCalls, 2);
+});
+
+test("projects available SQLite columns and tolerates real missing tables", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-projection-"));
+  temporaryRoots.push(root);
+  const databaseFile = path.join(root, "minimal.sqlite");
+  const database = createDatabase(databaseFile, "CREATE TABLE item (id TEXT);");
+  database.prepare("INSERT INTO item VALUES (?)").run("one");
+  database.close();
+  const rows = await withSqliteReadOnly(databaseFile, (db) =>
+    readProjectedRows(db, "item", ["id", "missing"]),
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.id, "one");
+
+  const paths = fixture();
+  const paseoDb = createDatabase(
+    path.join(paths.paseoHome, "paseo.db"),
+    "CREATE TABLE timeline_scopes (legacy TEXT);",
+  );
+  paseoDb.close();
+  const openCodeDb = createDatabase(
+    path.join(paths.opencodeHome, "opencode.db"),
+    "CREATE TABLE session_v2 (id TEXT, cwd TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER);",
+  );
+  openCodeDb.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?)").run(
+    "open-minimal",
+    "/work",
+    2,
+    3,
+    4,
+  );
+  openCodeDb.close();
+  const snapshot = await scanSessions({
+    paths,
+    forceRefresh: true,
+    callerEnv: {},
+    listProcesses: () => "",
+  });
+  assert.equal(snapshot.warnings.length, 0);
+  const openSession = snapshot.cliSessions.find((session) => session.id === "open-minimal");
+  assert.equal(openSession?.cwd, "/work");
+  assert.equal(openSession?.tokensUsed, 9);
 });
 
 test("recognizes SQLite extended busy and locked error codes", () => {
@@ -769,11 +804,11 @@ test("protects a shared CLI session when only one archived Paseo Agent is active
   });
   const database = createDatabase(
     path.join(paths.codexHome, "state_5.sqlite"),
-    "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, archived_at INTEGER, archived INTEGER, source TEXT, title TEXT, cwd TEXT, model TEXT, step_count INTEGER, tokens_used INTEGER);",
+    "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, archived_at INTEGER, archived INTEGER, source TEXT, title TEXT, cwd TEXT, model TEXT, tokens_used INTEGER);",
   );
   database
-    .prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run("codex-shared", "", 1700000000, 1700000100, 1700000200, 1, "exec", "Shared", "/work", "gpt", 1, 1);
+    .prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run("codex-shared", "", 1700000000, 1700000100, 1700000200, 1, "exec", "Shared", "/work", "gpt", 1);
   database.close();
 
   clearScanCache();

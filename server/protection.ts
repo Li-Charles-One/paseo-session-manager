@@ -81,6 +81,15 @@ function createProtectionState(
   const childrenBySession = new Map<string, CliSession[]>();
   const agentsBySession = new Map<string, PaseoAgent[]>();
   const sessionsByAgent = new Map<string, CliSession[]>();
+  const processByAgent = new Map<string, Set<string>>();
+  for (const process of snapshot.runningProcesses ?? []) {
+    if (!process.agentId) {
+      continue;
+    }
+    const providers = processByAgent.get(process.agentId) ?? new Set<string>();
+    providers.add(process.provider);
+    processByAgent.set(process.agentId, providers);
+  }
 
   for (const agent of snapshot.paseoAgents) {
     if (agent.provider && agent.cliSessionId) {
@@ -233,14 +242,12 @@ function createProtectionState(
     if (callerEnv.PASEO_AGENT_ID && callerEnv.PASEO_AGENT_ID === agent.id) {
       markAgent(agent, "current_caller_session");
     }
-    for (const process of snapshot.runningProcesses ?? []) {
-      if (
-        Boolean(process.agentId) &&
-        process.agentId === agent.id &&
-        (!agent.provider || process.provider === agent.provider)
-      ) {
-        markAgent(agent, "active_process_detected");
-      }
+    const processProviders = processByAgent.get(agent.id);
+    if (
+      processProviders &&
+      (!agent.provider || processProviders.has(agent.provider))
+    ) {
+      markAgent(agent, "active_process_detected");
     }
     if (
       agent.cliSessionId &&
@@ -280,27 +287,21 @@ function createProtectionState(
     ) {
       markSession(session, "current_caller_session", true, true);
     }
-    for (const process of snapshot.runningProcesses ?? []) {
-      if (!Boolean(process.agentId)) {
-        continue;
-      }
-      const matchesSessionAgent = process.agentId === session.paseoAgentId;
-      const matchesAssociatedAgent = (
-        agentsBySession.get(cliKey(session)) ?? []
-      ).some(
-        (agent) => agent.id === process.agentId && agent.provider === session.provider,
-      );
-      if (
-        process.provider === session.provider &&
-        (matchesSessionAgent || matchesAssociatedAgent)
-      ) {
-        markSession(session, "active_process_detected", true, true);
-      }
+    const hasProcessForAgent = (agentId: string | undefined): boolean =>
+      Boolean(agentId && processByAgent.get(agentId)?.has(session.provider));
+    if (
+      hasProcessForAgent(session.paseoAgentId) ||
+      (agentsBySession.get(cliKey(session)) ?? []).some((agent) =>
+        agent.provider === session.provider && hasProcessForAgent(agent.id),
+      )
+    ) {
+      markSession(session, "active_process_detected", true, true);
     }
   }
 
-  while (queue.length > 0) {
-    const item = queue.shift();
+  let queueIndex = 0;
+  while (queueIndex < queue.length) {
+    const item = queue[queueIndex++];
     if (!item) {
       continue;
     }
@@ -361,11 +362,7 @@ function createProtectionState(
         const hasOtherUpwardSignal = cliUpwardLinkedSignals.has(item.key);
         if (
           directSignal === "active_process_detected" &&
-          !(snapshot.runningProcesses ?? []).some(
-            (process) =>
-              process.agentId === agent.id &&
-              process.provider === session.provider,
-          )
+          !processByAgent.get(agent.id)?.has(session.provider)
         ) {
           if (!hasOtherUpwardSignal) {
             continue;

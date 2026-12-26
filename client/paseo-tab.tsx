@@ -193,14 +193,14 @@ export function PaseoTab({
       ) : grouped ? (
         inventory.paseoRootTrees.map((tree) => {
           const treeAgents = agents.filter((agent) =>
-            tree.agents.some((item) => item.id === agent.id),
+            tree.agentIds.includes(agent.id),
           );
           return treeAgents.length > 0 ? (
             <SectionCard
               key={tree.rootAgentId}
               theme={theme}
               title={tree.title ?? "未命名主控会话"}
-              subtitle={`共 ${tree.agents.length} 个子会话 · ${tree.archivedChildCount} 个已归档 · 底层 ${formatBytes(tree.cliBytes)}`}
+              subtitle={`共 ${tree.agentIds.length} 个子会话 · ${tree.archivedChildCount} 个已归档 · 底层 ${formatBytes(tree.cliBytes)}`}
               trailing={
                 <ActionButton
                   theme={theme}

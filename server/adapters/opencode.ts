@@ -3,16 +3,13 @@ import path from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import type { CliSession } from "../../shared/session-contracts";
 import {
-  findPaseoAgent,
   normalizeTimestampToIso,
-  rootAgentIdFor,
-  sanitizeMetadata,
   type AdapterOperationResult,
   type AdapterRuntime,
   type CliSessionAdapter,
   runtimeCommandRunner,
 } from "./types";
-import { readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
+import { readProjectedRows, readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
 import {
   assertSafeSessionId,
   invokeCommand,
@@ -127,10 +124,25 @@ export const opencodeAdapter: CliSessionAdapter = {
       try {
         await withSqliteReadOnly(dbFile, (db) => {
           rows.push(
-            ...readRowsIfTable<OpenCodeRow>(
+            ...readProjectedRows<OpenCodeRow>(
               db,
               "session_v2",
-              "SELECT * FROM session_v2",
+              [
+                "id",
+                "parent_id",
+                "directory",
+                "cwd",
+                "title",
+                "model",
+                "time_created",
+                "time_updated",
+                "time_archived",
+                "step_count",
+                "tokens_used",
+                "tokens_input",
+                "tokens_output",
+                "tokens_reasoning",
+              ],
             ),
           );
           projectCount = rowCount(
@@ -159,32 +171,26 @@ export const opencodeAdapter: CliSessionAdapter = {
       worktreeCount,
     });
 
-    const result: CliSession[] = [];
-    for (const row of rows) {
+    return rows.flatMap((row): CliSession[] => {
       const id = stringValue(row.id);
       if (!id) {
-        continue;
+        return [];
       }
       const parentCliSessionId = stringValue(row.parent_id);
-      const paseo = findPaseoAgent(ctx.paseo.agents, "opencode", id);
       const archivedAt = normalizeTimestampToIso(row.time_archived);
       let category: CliSession["category"];
-      if (paseo) {
-        category = paseo.archivedAt ? "paseo_archived" : "paseo_active";
-      } else if (parentCliSessionId) {
+      if (parentCliSessionId) {
         category = "native_subagent";
       } else {
         category = "standalone_cli";
       }
 
-      result.push({
+      return [{
         id,
         provider: "opencode",
         title: stringValue(row.title),
         category,
         parentCliSessionId,
-        paseoAgentId: paseo?.id,
-        paseoRootAgentId: rootAgentIdFor(ctx.paseo, paseo?.id),
         cwd: stringValue(row.directory ?? row.cwd),
         model: stringValue(row.model),
         stepCount: numberValue(row.step_count),
@@ -197,9 +203,7 @@ export const opencodeAdapter: CliSessionAdapter = {
         installed: Boolean(dbExists),
         protected: false,
         protectionReasons: [],
-        metadata: sanitizeMetadata(row),
-      });
-    }
-    return result;
+      } satisfies CliSession];
+    });
   },
 };

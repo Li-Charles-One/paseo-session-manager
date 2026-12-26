@@ -4,14 +4,20 @@ import fs from "node:fs";
 import {
   cliProviderLabel,
   isJunkCliCategory,
-  SessionInventorySnapshotSchema,
   type CliProviderId,
   type CliSession,
   type PaseoAgent,
   type ProviderSummary,
   type SessionInventorySnapshot,
 } from "../shared/session-contracts";
-import { scanPaseo, type PaseoScanResult } from "./paseo-scanner";
+import {
+  inspectProcesses,
+  type ProcessInfo,
+} from "./process-inspector";
+import {
+  scanPaseoCore,
+  type PaseoScanResult,
+} from "./paseo-scanner";
 import { cliAdapters } from "./adapters/registry";
 import type { ScanPaths } from "./adapters/types";
 import { createProtectionEvaluator } from "./protection";
@@ -43,6 +49,17 @@ let cache:
     }
   | undefined;
 let cacheGeneration = 0;
+const inFlight = new Map<
+  string,
+  {
+    generation: number;
+    promise: Promise<SessionInventorySnapshot>;
+  }
+>();
+let scanSequence = 0;
+let latestCacheSequence = 0;
+const processListerIds = new WeakMap<Function, number>();
+let nextProcessListerId = 1;
 
 function sessionKey(session: Pick<CliSession, "provider" | "id">): string {
   return `cli:${session.provider}:${session.id}`;
@@ -62,7 +79,7 @@ function isRunningCliSession(session: CliSession): boolean {
   );
 }
 
-function processProvider(kind: "antigravity" | "codex" | "opencode"): CliProviderId {
+function processProvider(kind: ProcessInfo["kind"]): CliProviderId {
   return kind;
 }
 
@@ -80,64 +97,12 @@ function uniqueSessions(sessions: CliSession[]): CliSession[] {
   return result;
 }
 
-function descendantsOf(
-  root: CliSession,
-  sessions: CliSession[],
-): CliSession[] {
-  const result: CliSession[] = [];
-  const visited = new Set<string>([sessionKey(root)]);
-  const pending = [root];
-  while (pending.length > 0) {
-    const parent = pending.shift();
-    if (!parent) {
-      continue;
-    }
-    for (const child of sessions) {
-      if (
-        child.provider !== parent.provider ||
-        child.parentCliSessionId !== parent.id
-      ) {
-        continue;
-      }
-      const key = sessionKey(child);
-      if (visited.has(key)) {
-        continue;
-      }
-      visited.add(key);
-      result.push(child);
-      pending.push(child);
-    }
-  }
-  return result;
-}
-
-function addSessionKey(
-  target: Set<string>,
-  session: CliSession,
-): void {
-  target.add(sessionKey(session));
-}
-
 function bytesForKeys(keys: Set<string>, byKey: Map<string, CliSession>): number {
   let bytes = 0;
   for (const key of keys) {
     bytes += byKey.get(key)?.bytes ?? 0;
   }
   return bytes;
-}
-
-function countByProvider(
-  keys: Set<string>,
-  byKey: Map<string, CliSession>,
-  provider: CliProviderId,
-): number {
-  let count = 0;
-  for (const key of keys) {
-    if (byKey.get(key)?.provider === provider) {
-      count += 1;
-    }
-  }
-  return count;
 }
 
 async function installedProviders(paths: ScanPaths): Promise<Record<CliProviderId, boolean>> {
@@ -170,7 +135,7 @@ async function installedProviders(paths: ScanPaths): Promise<Record<CliProviderI
 function protectSessions(
   agents: PaseoAgent[],
   sessions: CliSession[],
-  processes: PaseoScanResult["processes"],
+  processes: ProcessInfo[],
   callerEnv: Record<string, string | undefined>,
 ): void {
   const runningProcesses = processes.map((process) => ({
@@ -201,6 +166,24 @@ function protectSessions(
   }
 }
 
+function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): void {
+  for (const session of sessions) {
+    const linked = paseo.agentByProviderSession?.get(
+      `${session.provider}:${session.id}`,
+    );
+    if (!linked) {
+      session.paseoAgentId = undefined;
+      session.paseoRootAgentId = undefined;
+      continue;
+    }
+    session.paseoAgentId = linked.id;
+    session.paseoRootAgentId = (
+      paseo.rootAgentIdByAgentId ?? paseo.rootAgentById
+    )?.get(linked.id);
+    session.category = linked.archivedAt ? "paseo_archived" : "paseo_active";
+  }
+}
+
 function buildReclaimSets(
   paseo: PaseoAgent[],
   sessions: CliSession[],
@@ -211,6 +194,20 @@ function buildReclaimSets(
   total: Set<string>;
 } {
   const byKey = new Map(sessions.map((session) => [sessionKey(session), session]));
+  const childrenByKey = new Map<string, CliSession[]>();
+  for (const session of sessions) {
+    if (!session.parentCliSessionId) {
+      continue;
+    }
+    const parentKey = sessionKey({
+      provider: session.provider,
+      id: session.parentCliSessionId,
+    });
+    const children = childrenByKey.get(parentKey) ?? [];
+    children.push(session);
+    childrenByKey.set(parentKey, children);
+  }
+
   const cleanableArchived = new Set<string>();
   const junk = new Set<string>();
   const standalone = new Set<string>();
@@ -222,63 +219,89 @@ function buildReclaimSets(
   );
 
   for (const session of sessions) {
+    const key = sessionKey(session);
     if (!session.protected && isJunkCliCategory(session.category)) {
-      addSessionKey(junk, session);
-      addSessionKey(total, session);
+      junk.add(key);
+      total.add(key);
     }
     if (
       !session.protected &&
       (session.category === "standalone_cli" || session.category === "auto_review")
     ) {
-      addSessionKey(standalone, session);
+      standalone.add(key);
     }
   }
 
-  for (const session of sessions) {
-    if (
-      session.protected ||
-      !session.paseoAgentId ||
-      !archivedAgents.has(session.paseoAgentId)
-    ) {
+  const pendingArchived: CliSession[] = sessions.filter(
+    (session) =>
+      !session.protected &&
+      Boolean(session.paseoAgentId) &&
+      archivedAgents.has(session.paseoAgentId as string),
+  );
+  const visitedArchived = new Set<string>();
+  let archivedIndex = 0;
+  while (archivedIndex < pendingArchived.length) {
+    const session = pendingArchived[archivedIndex++];
+    if (!session) {
       continue;
     }
-    addSessionKey(cleanableArchived, session);
-    addSessionKey(total, session);
-    for (const child of descendantsOf(session, sessions)) {
+    const key = sessionKey(session);
+    if (visitedArchived.has(key)) {
+      continue;
+    }
+    visitedArchived.add(key);
+    if (!session.protected) {
+      cleanableArchived.add(key);
+      total.add(key);
+    }
+    for (const child of childrenByKey.get(key) ?? []) {
       if (!child.protected && child.category === "native_subagent") {
-        addSessionKey(cleanableArchived, child);
-        addSessionKey(total, child);
+        pendingArchived.push(child);
       }
     }
   }
 
-  let nativeChanged = true;
-  while (nativeChanged) {
-    nativeChanged = false;
-    for (const session of sessions) {
+  const pendingNative = sessions.filter(
+    (session) => {
       if (
         session.protected ||
         session.category !== "native_subagent" ||
-        session.paseoAgentId ||
-        total.has(sessionKey(session))
+        session.paseoAgentId
       ) {
-        continue;
+        return false;
       }
-      const parent = session.parentCliSessionId
-        ? byKey.get(sessionKey({ provider: session.provider, id: session.parentCliSessionId }))
+      const parentKey = session.parentCliSessionId
+        ? sessionKey({ provider: session.provider, id: session.parentCliSessionId })
         : undefined;
-      if (!session.parentCliSessionId || !parent || total.has(sessionKey(parent))) {
-        addSessionKey(total, session);
-        nativeChanged = true;
+      return !parentKey || !byKey.has(parentKey) || total.has(parentKey);
+    },
+  );
+  const visitedNative = new Set<string>();
+  let nativeIndex = 0;
+  while (nativeIndex < pendingNative.length) {
+    const session = pendingNative[nativeIndex++];
+    if (!session) {
+      continue;
+    }
+    const key = sessionKey(session);
+    if (visitedNative.has(key)) {
+      continue;
+    }
+    visitedNative.add(key);
+    if (!session.protected && !session.paseoAgentId) {
+      total.add(key);
+      for (const child of childrenByKey.get(key) ?? []) {
+        if (
+          !child.protected &&
+          child.category === "native_subagent" &&
+          !child.paseoAgentId
+        ) {
+          pendingNative.push(child);
+        }
       }
     }
   }
 
-  for (const key of [...total]) {
-    if (!byKey.has(key)) {
-      total.delete(key);
-    }
-  }
   return { cleanableArchived, junk, standalone, total };
 }
 
@@ -289,119 +312,172 @@ function buildProviderSummaries(
   totalReclaimable: Set<string>,
   junk: Set<string>,
 ): ProviderSummary[] {
+  interface ProviderAggregate {
+    totalCount: number;
+    activeCount: number;
+    totalBytes: number;
+    cleanableCount: number;
+    cleanableBytes: number;
+    junkCount: number;
+  }
+  const aggregates = new Map<CliProviderId, ProviderAggregate>();
+  for (const adapter of cliAdapters) {
+    aggregates.set(adapter.id, {
+      totalCount: 0,
+      activeCount: 0,
+      totalBytes: stats.get(adapter.id)?.databaseBytes ?? 0,
+      cleanableCount: 0,
+      cleanableBytes: 0,
+      junkCount: 0,
+    });
+  }
+  for (const session of sessions) {
+    const aggregate = aggregates.get(session.provider);
+    if (!aggregate) {
+      continue;
+    }
+    const key = sessionKey(session);
+    aggregate.totalCount += 1;
+    aggregate.totalBytes += session.bytes;
+    if (session.category === "paseo_active" || isRunningCliSession(session)) {
+      aggregate.activeCount += 1;
+    }
+    if (totalReclaimable.has(key)) {
+      aggregate.cleanableCount += 1;
+      aggregate.cleanableBytes += session.bytes;
+    }
+    if (junk.has(key)) {
+      aggregate.junkCount += 1;
+    }
+  }
   return cliAdapters.map((adapter) => {
-    const providerSessions = sessions.filter(
-      (session) => session.provider === adapter.id,
-    );
+    const aggregate = aggregates.get(adapter.id) as ProviderAggregate;
     const providerStats = stats.get(adapter.id);
-    const totalBytes =
-      providerSessions.reduce((sum, session) => sum + session.bytes, 0) +
-      (providerStats?.databaseBytes ?? 0);
     return {
       provider: adapter.id,
       label: adapter.label || cliProviderLabel(adapter.id),
       installed: installed[adapter.id],
-      totalCount: providerSessions.length,
-      activeCount: providerSessions.filter(
-        (session) =>
-          session.category === "paseo_active" || isRunningCliSession(session),
-      ).length,
-      cleanableCount: countByProvider(totalReclaimable, new Map(providerSessions.map((session) => [sessionKey(session), session])), adapter.id),
-      junkCount: countByProvider(junk, new Map(providerSessions.map((session) => [sessionKey(session), session])), adapter.id),
-      totalBytes,
-      reclaimableBytes: [...totalReclaimable]
-        .filter((key) => key.startsWith(`cli:${adapter.id}:`))
-        .reduce((sum, key) =>
-          sum + (providerSessions.find((session) => sessionKey(session) === key)?.bytes ?? 0),
-        0),
+      totalCount: aggregate.totalCount,
+      activeCount: aggregate.activeCount,
+      cleanableCount: aggregate.cleanableCount,
+      junkCount: aggregate.junkCount,
+      totalBytes: aggregate.totalBytes,
+      reclaimableBytes: aggregate.cleanableBytes,
       projectCount: providerStats?.projectCount,
       worktreeCount: providerStats?.worktreeCount,
     };
   });
 }
 
-function cacheKey(paths: ScanPaths, callerEnv: Record<string, string | undefined>): string {
-  return JSON.stringify({
-    paths,
-    paseoAgentId: callerEnv.PASEO_AGENT_ID,
-    antigravityConversationId: callerEnv.ANTIGRAVITY_CONVERSATION_ID,
-  });
+function applyTreeCliBytes(
+  paseo: PaseoScanResult,
+  sessions: CliSession[],
+): void {
+  const byKey = new Map(sessions.map((session) => [sessionKey(session), session]));
+  const childrenByKey = new Map<string, CliSession[]>();
+  for (const session of sessions) {
+    if (!session.parentCliSessionId) {
+      continue;
+    }
+    const parentKey = sessionKey({ provider: session.provider, id: session.parentCliSessionId });
+    const children = childrenByKey.get(parentKey) ?? [];
+    children.push(session);
+    childrenByKey.set(parentKey, children);
+  }
+  const rootByAgent =
+    paseo.rootAgentIdByAgentId ?? paseo.rootAgentById ?? new Map<string, string>();
+  const sessionRoot = new Map<string, string>();
+  const pending: Array<{ session: CliSession; root: string }> = [];
+  for (const session of sessions) {
+    if (session.paseoAgentId) {
+      const root = rootByAgent.get(session.paseoAgentId);
+      if (root) {
+        pending.push({ session, root });
+      }
+    }
+  }
+  let pendingIndex = 0;
+  while (pendingIndex < pending.length) {
+    const item = pending[pendingIndex++];
+    if (!item) {
+      continue;
+    }
+    const key = sessionKey(item.session);
+    if (sessionRoot.has(key)) {
+      continue;
+    }
+    sessionRoot.set(key, item.root);
+    for (const child of childrenByKey.get(key) ?? []) {
+      pending.push({ session: child, root: item.root });
+    }
+  }
+  const bytesByRoot = new Map<string, number>();
+  for (const [key, root] of sessionRoot) {
+    bytesByRoot.set(root, (bytesByRoot.get(root) ?? 0) + (byKey.get(key)?.bytes ?? 0));
+  }
+  for (const tree of paseo.rootTrees) {
+    tree.cliBytes = bytesByRoot.get(tree.rootAgentId) ?? 0;
+  }
 }
 
-export async function scanSessions(
-  options: ScanOptions = {},
+function emptyPaseoResult(): PaseoScanResult {
+  return {
+    agents: [],
+    rootTrees: [],
+    dbBytes: 0,
+    warnings: [],
+    processes: [],
+    agentByProviderSession: new Map(),
+    rootAgentIdByAgentId: new Map(),
+  };
+}
+
+async function scanSessionsUncached(
+  options: ScanOptions,
+  paths: ScanPaths,
+  callerEnv: Record<string, string | undefined>,
+  now: number,
+  generationAtStart: number,
+  key: string,
+  sequence: number | undefined,
+  canPublishCache: boolean,
 ): Promise<SessionInventorySnapshot> {
-  const now = Date.now();
-  const generationAtStart = cacheGeneration;
-  const ttl = options.cacheTtlMs ?? 5000;
-  const paths = { ...defaultScanPaths(), ...(options.paths ?? {}) };
-  const callerEnv = options.callerEnv ?? process.env;
-  const key = cacheKey(paths, callerEnv);
-  if (
-    !options.forceRefresh &&
-    cache &&
-    cache.key === key &&
-    now - cache.at < ttl
-  ) {
-    return cache.snapshot;
-  }
-
   const warnings: string[] = [];
-  let paseo: PaseoScanResult;
-  try {
-    paseo = await scanPaseo(paths, options.listProcesses);
-    warnings.push(...paseo.warnings);
-  } catch (error) {
-    warnings.push(`Paseo 扫描失败: ${String(error)}`);
-    paseo = {
-      agents: [],
-      rootTrees: [],
-      dbBytes: 0,
-      warnings: [],
-      processes: [],
-    };
-  }
-
   const providerStats = new Map<
     CliProviderId,
     { databaseBytes?: number; projectCount?: number; worktreeCount?: number }
   >();
-  const sessions: CliSession[] = [];
-  for (const adapter of cliAdapters) {
-    try {
-      sessions.push(
-        ...(await adapter.scan({
-          paths,
-          paseo,
-          warnings,
-          listProcesses: options.listProcesses,
-          providerStats,
-        })),
-      );
-    } catch (error) {
+  const paseoPromise = scanPaseoCore(paths).catch((error) => {
+    warnings.push(`Paseo 扫描失败: ${String(error)}`);
+    return emptyPaseoResult();
+  });
+  const processesPromise = inspectProcesses(options.listProcesses, warnings);
+  const installedPromise = installedProviders(paths);
+  const adapterPromises = cliAdapters.map((adapter) =>
+    adapter.scan({
+      paths,
+      warnings,
+      listProcesses: options.listProcesses,
+      providerStats,
+    }).catch((error) => {
       warnings.push(`${adapter.label} 扫描失败: ${String(error)}`);
-    }
-  }
+      return [] as CliSession[];
+    }),
+  );
 
-  const unique = uniqueSessions(sessions);
-  protectSessions(paseo.agents, unique, paseo.processes, callerEnv);
+  const [paseo, processes, adapterResults, installed] = await Promise.all([
+    paseoPromise,
+    processesPromise,
+    Promise.all(adapterPromises),
+    installedPromise,
+  ]);
+  warnings.push(...paseo.warnings);
+  const unique = uniqueSessions(adapterResults.flat());
+  linkPaseoAndCli(paseo, unique);
+  protectSessions(paseo.agents, unique, processes, callerEnv);
+  applyTreeCliBytes(paseo, unique);
 
   const byKey = new Map(unique.map((session) => [sessionKey(session), session]));
-  for (const tree of paseo.rootTrees) {
-    const treeAgentIds = new Set(tree.agents.map((agent) => agent.id));
-    const treeSessions = unique.filter(
-      (session) => session.paseoAgentId && treeAgentIds.has(session.paseoAgentId),
-    );
-    const treeKeys = new Set<string>();
-    for (const session of treeSessions) {
-      addSessionKey(treeKeys, session);
-      for (const child of descendantsOf(session, unique)) {
-        addSessionKey(treeKeys, child);
-      }
-    }
-    tree.cliBytes = bytesForKeys(treeKeys, byKey);
-  }
-
   const cleanableSets = buildReclaimSets(paseo.agents, unique);
   const junkBytes = bytesForKeys(cleanableSets.junk, byKey);
   const standaloneBytes = bytesForKeys(cleanableSets.standalone, byKey);
@@ -411,7 +487,6 @@ export async function scanSessions(
     (sum, stats) => sum + (stats.databaseBytes ?? 0),
     0,
   );
-  const installed = await installedProviders(paths);
   const providers = buildProviderSummaries(
     unique,
     providerStats,
@@ -421,7 +496,7 @@ export async function scanSessions(
   );
   const activePaseoCount = paseo.agents.filter((agent) => !agent.archivedAt).length;
   const archivedPaseoCount = paseo.agents.filter((agent) => Boolean(agent.archivedAt)).length;
-  const runningProcesses = paseo.processes.map((process) => ({
+  const runningProcesses = processes.map((process) => ({
     pid: process.pid,
     provider: processProvider(process.kind),
     agentId: process.paseoAgentId,
@@ -429,8 +504,7 @@ export async function scanSessions(
     elapsed: process.elapsed,
     command: process.command,
   }));
-
-  const snapshot = SessionInventorySnapshotSchema.parse({
+  const snapshot: SessionInventorySnapshot = {
     generatedAt: new Date(now).toISOString(),
     paseoAgents: paseo.agents,
     paseoRootTrees: paseo.rootTrees,
@@ -453,20 +527,137 @@ export async function scanSessions(
     },
     warnings,
     installed,
-  });
-  if (generationAtStart === cacheGeneration) {
-    cache = { key, at: now, snapshot };
+  };
+  if (
+    generationAtStart === cacheGeneration &&
+    canPublishCache &&
+    sequence !== undefined &&
+    latestCacheSequence === sequence
+  ) {
+    cache = {
+      key,
+      at: now,
+      snapshot,
+    };
   }
   return snapshot;
 }
 
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stableValue);
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(record)
+        .sort()
+        .map((key) => [key, stableValue(record[key])]),
+    );
+  }
+  return value;
+}
+
+function cacheKey(
+  paths: ScanPaths,
+  callerEnv: Record<string, string | undefined>,
+  listProcesses?: ScanOptions["listProcesses"],
+): string {
+  let processListerId = 0;
+  if (typeof listProcesses === "function") {
+    processListerId = processListerIds.get(listProcesses) ?? 0;
+    if (processListerId === 0) {
+      processListerId = nextProcessListerId++;
+      processListerIds.set(listProcesses, processListerId);
+    }
+  }
+  return JSON.stringify(
+    stableValue({
+      callerEnv: {
+        PASEO_AGENT_ID: callerEnv.PASEO_AGENT_ID ?? "",
+        ANTIGRAVITY_CONVERSATION_ID:
+          callerEnv.ANTIGRAVITY_CONVERSATION_ID ?? "",
+      },
+      listProcesses: processListerId,
+      paths,
+    }),
+  );
+}
+
+async function scanSessionsInternal(
+  options: ScanOptions = {},
+  retryOnGenerationChange = true,
+): Promise<SessionInventorySnapshot> {
+  const now = Date.now();
+  const generationAtStart = cacheGeneration;
+  const ttl = options.cacheTtlMs ?? 5000;
+  const paths = { ...defaultScanPaths(), ...(options.paths ?? {}) };
+  const callerEnv = options.callerEnv ?? process.env;
+  const key = cacheKey(paths, callerEnv, options.listProcesses);
+  const forceRefresh = options.forceRefresh === true;
+  const canReadCache = !forceRefresh && ttl > 0;
+  const canPublishCache = ttl > 0;
+  if (canReadCache && cache && cache.key === key && now - cache.at < ttl) {
+    return cache.snapshot;
+  }
+  const currentInFlight = canReadCache ? inFlight.get(key) : undefined;
+  if (
+    canReadCache &&
+    currentInFlight?.generation === generationAtStart
+  ) {
+    return currentInFlight.promise;
+  }
+  const sequence = canPublishCache ? ++scanSequence : undefined;
+  if (canPublishCache && sequence !== undefined) {
+    latestCacheSequence = sequence;
+  }
+  const promise = scanSessionsUncached(
+    options,
+    paths,
+    callerEnv,
+    now,
+    generationAtStart,
+    key,
+    sequence,
+    canPublishCache,
+  );
+  if (canPublishCache) {
+    inFlight.set(key, {
+      generation: generationAtStart,
+      promise,
+    });
+  }
+  try {
+    const snapshot = await promise;
+    if (
+      retryOnGenerationChange &&
+      forceRefresh &&
+      generationAtStart !== cacheGeneration
+    ) {
+      return scanSessionsInternal(options, false);
+    }
+    return snapshot;
+  } finally {
+    if (canPublishCache && inFlight.get(key)?.promise === promise) {
+      inFlight.delete(key);
+    }
+  }
+}
+
+export function scanSessions(
+  options: ScanOptions = {},
+): Promise<SessionInventorySnapshot> {
+  return scanSessionsInternal(options);
+}
+
 export function clearScanCache(): void {
-  cache = undefined;
+  invalidateScanCache();
 }
 
 export function invalidateScanCache(): void {
   cacheGeneration += 1;
-  clearScanCache();
+  cache = undefined;
+  inFlight.clear();
 }
 
 export { normalizeTimestampToIso } from "./adapters/types";

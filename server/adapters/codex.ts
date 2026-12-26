@@ -3,16 +3,14 @@ import path from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import type { CliSession } from "../../shared/session-contracts";
 import {
-  findPaseoAgent,
   normalizeTimestampToIso,
-  rootAgentIdFor,
-  sanitizeMetadata,
   type AdapterOperationResult,
   type AdapterRuntime,
   type CliSessionAdapter,
   runtimeCommandRunner,
 } from "./types";
-import { readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
+import { mapWithConcurrency } from "../concurrency";
+import { readProjectedRows, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
 import {
   assertCodexSessionId,
   invokeCommand,
@@ -180,13 +178,30 @@ export const codexAdapter: CliSessionAdapter = {
       try {
         await withSqliteReadOnly(dbFile, (db) => {
           rows.push(
-            ...readRowsIfTable<CodexRow>(db, "threads", "SELECT * FROM threads"),
+            ...readProjectedRows<CodexRow>(
+              db,
+              "threads",
+              [
+                "id",
+                "rollout_path",
+                "created_at",
+                "updated_at",
+                "archived_at",
+                "archived",
+                "source",
+                "title",
+                "cwd",
+                "model",
+                "step_count",
+                "tokens_used",
+              ],
+            ),
           );
           edges.push(
-            ...readRowsIfTable<CodexRow>(
+            ...readProjectedRows<CodexRow>(
               db,
               "thread_spawn_edges",
-              "SELECT * FROM thread_spawn_edges",
+              ["parent_thread_id", "child_thread_id"],
             ),
           );
         });
@@ -220,25 +235,20 @@ export const codexAdapter: CliSessionAdapter = {
     }
 
     const childIds = new Set(parentByChild.keys());
-    const result: CliSession[] = [];
-    for (const row of rows) {
+    return mapWithConcurrency(rows, 16, async (row): Promise<CliSession | undefined> => {
       const id = stringValue(row.id);
       if (!id) {
-        continue;
+        return undefined;
       }
 
       const source = parseSource(row.source);
-      const sourceText = typeof row.source === "string" ? row.source : "";
-      const paseo = findPaseoAgent(ctx.paseo.agents, "codex", id);
       const sessionRecordPath = stringValue(row.rollout_path);
       const sessionRecord = await sessionRecordSize(sessionRecordPath);
       const archivedAt = normalizeTimestampToIso(row.archived_at);
       const archived =
         booleanValue(row.archived) || Boolean(archivedAt);
       let category: CliSession["category"];
-      if (paseo) {
-        category = paseo.archivedAt ? "paseo_archived" : "paseo_active";
-      } else if (childIds.has(id) || sourceIndicates(row.source, "thread_spawn")) {
+      if (childIds.has(id) || sourceIndicates(row.source, "thread_spawn")) {
         category = "native_subagent";
       } else if (sourceIndicates(row.source, "guardian") || source?.type === "guardian") {
         category = sessionRecord.missing ? "ghost_record" : "auto_review";
@@ -246,7 +256,7 @@ export const codexAdapter: CliSessionAdapter = {
         category = sessionRecord.missing ? "ghost_record" : "standalone_cli";
       }
 
-      result.push({
+      return {
         id,
         provider: "codex",
         title: stringValue(row.title),
@@ -256,8 +266,6 @@ export const codexAdapter: CliSessionAdapter = {
             ? "guardian"
             : undefined,
         parentCliSessionId: parentByChild.get(id),
-        paseoAgentId: paseo?.id,
-        paseoRootAgentId: rootAgentIdFor(ctx.paseo, paseo?.id),
         cwd: stringValue(row.cwd),
         model: stringValue(row.model),
         stepCount: numberValue(row.step_count),
@@ -271,9 +279,8 @@ export const codexAdapter: CliSessionAdapter = {
         installed: Boolean(dbExists),
         protected: false,
         protectionReasons: [],
-        metadata: sanitizeMetadata(row),
-      });
-    }
-    return result;
+        ...(sessionRecord.missing ? { metadata: { rolloutMissing: true } } : {}),
+      } as CliSession;
+    }).then((sessions) => sessions.filter((session): session is CliSession => Boolean(session)));
   },
 };

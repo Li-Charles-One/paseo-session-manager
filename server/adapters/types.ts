@@ -18,7 +18,6 @@ export interface ProviderScanStats {
 
 export interface ScannerContext {
   paths: ScanPaths;
-  paseo: PaseoScanResult;
   warnings: string[];
   listProcesses?: () => string | Promise<string>;
   providerStats?: Map<CliProviderId, ProviderScanStats>;
@@ -111,53 +110,31 @@ export function normalizeTimestampToIso(value: unknown): string | undefined {
   return date.toISOString();
 }
 
-export function toJsonValue(value: unknown): unknown {
-  if (value === null || typeof value === "string" || typeof value === "boolean") {
-    return value;
-  }
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : undefined;
-  }
-  if (typeof value === "bigint") {
-    const numeric = Number(value);
-    return Number.isSafeInteger(numeric) ? numeric : value.toString();
-  }
-  if (value instanceof Uint8Array) {
-    return Buffer.from(value).toString("base64");
-  }
-  if (Array.isArray(value)) {
-    return value.map(toJsonValue).filter((item) => item !== undefined);
-  }
-  if (typeof value === "object") {
-    const output: Record<string, unknown> = {};
-    for (const [key, nested] of Object.entries(value)) {
-      const converted = toJsonValue(nested);
-      if (converted !== undefined) {
-        output[key] = converted;
-      }
-    }
-    return output;
-  }
-  return undefined;
-}
-
-export function sanitizeMetadata(values: Record<string, unknown>): Record<string, unknown> {
-  const converted = toJsonValue(values);
-  return converted && typeof converted === "object" && !Array.isArray(converted)
-    ? converted as Record<string, unknown>
-    : {};
-}
-
 export function findPaseoAgent(
-  agents: PaseoAgent[],
+  paseo: PaseoScanResult | PaseoAgent[],
   provider: CliProviderId,
   sessionId: string,
 ): PaseoAgent | undefined {
+  if (Array.isArray(paseo)) {
+    const isActive = (agent: PaseoAgent): boolean =>
+      !agent.archivedAt ||
+      agent.lastStatus === "running" ||
+      agent.lastStatus === "initializing";
+    return paseo
+      .filter(
+        (agent) =>
+          agent.provider === provider && agent.cliSessionId === sessionId,
+      )
+      .sort((left, right) => Number(isActive(right)) - Number(isActive(left)))[0];
+  }
+  if (paseo.agentByProviderSession) {
+    return paseo.agentByProviderSession.get(`${provider}:${sessionId}`);
+  }
   const isActive = (agent: PaseoAgent): boolean =>
     !agent.archivedAt ||
     agent.lastStatus === "running" ||
     agent.lastStatus === "initializing";
-  return agents
+  return paseo.agents
     .filter(
       (agent) =>
         agent.provider === provider && agent.cliSessionId === sessionId,
@@ -172,7 +149,9 @@ export function rootAgentIdFor(
   if (!agentId) {
     return undefined;
   }
-  return paseo.rootTrees.find((tree) =>
-    tree.agents.some((agent) => agent.id === agentId),
-  )?.rootAgentId;
+  const indexed = paseo.rootAgentIdByAgentId ?? paseo.rootAgentById;
+  if (indexed) {
+    return indexed.get(agentId);
+  }
+  return paseo.rootTrees.find((tree) => tree.agentIds.includes(agentId))?.rootAgentId;
 }

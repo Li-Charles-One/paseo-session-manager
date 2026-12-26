@@ -2,12 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CliSession } from "../../shared/session-contracts";
 import {
-  findPaseoAgent,
-  rootAgentIdFor,
   type AdapterOperationResult,
   type AdapterRuntime,
   type CliSessionAdapter,
 } from "./types";
+import { mapWithConcurrency } from "../concurrency";
 import { assertSafeSessionId } from "../cli-runner";
 
 async function files(dir: string, output: string[] = []): Promise<string[]> {
@@ -166,36 +165,29 @@ export const claudeAdapter: CliSessionAdapter = {
   deleteSessions: deleteClaudeSessions,
   async scan(ctx) {
     const root = path.join(ctx.paths.claudeHome, "projects");
-    const rootStat = await fs.promises.stat(root).catch(() => undefined);
+    const rootStatPromise = fs.promises.stat(root).catch(() => undefined);
+    const filesPromise = files(root);
+    const rootStat = await rootStatPromise;
     const installed = Boolean(rootStat?.isDirectory());
-    const result: CliSession[] = [];
 
     if (!installed) {
-      return result;
+      return [];
     }
 
-    for (const file of await files(root)) {
+    const sessionFiles = await filesPromise;
+    return mapWithConcurrency(sessionFiles, 16, async (file) => {
       const id = path.basename(file, ".jsonl");
-      const paseo = findPaseoAgent(ctx.paseo.agents, "claude", id);
       const stat = await fs.promises.stat(file).catch(() => undefined);
-      result.push({
+      return {
         id,
         provider: "claude",
-        category: paseo
-          ? paseo.archivedAt
-            ? "paseo_archived"
-            : "paseo_active"
-          : "standalone_cli",
-        paseoAgentId: paseo?.id,
-        paseoRootAgentId: rootAgentIdFor(ctx.paseo, paseo?.id),
+        category: "standalone_cli",
         bytes: stat?.size ?? 0,
         updatedAt: stat ? new Date(stat.mtimeMs).toISOString() : undefined,
         installed,
         protected: false,
         protectionReasons: [],
-        metadata: { file },
-      });
-    }
-    return result;
+      } satisfies CliSession;
+    });
   },
 };

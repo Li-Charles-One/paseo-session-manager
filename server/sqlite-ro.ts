@@ -148,6 +148,64 @@ export function readRows<T extends SqliteRow = SqliteRow>(
   return db.prepare(sql).all(...params) as T[];
 }
 
+const SQLITE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function assertIdentifier(value: string, kind: string): void {
+  if (!SQLITE_IDENTIFIER.test(value)) {
+    throw new Error(`无效的 SQLite ${kind} 标识符`);
+  }
+}
+
+function quotedIdentifier(value: string, kind: string): string {
+  assertIdentifier(value, kind);
+  return `"${value}"`;
+}
+
+function tableColumns(db: DatabaseSync, table: string): Set<string> {
+  const rows = readRows<{ name?: SQLOutputValue }>(
+    db,
+    `PRAGMA table_info(${quotedIdentifier(table, "表")})`,
+  );
+  return new Set(
+    rows
+      .map((row) => row.name)
+      .filter((name): name is string => typeof name === "string"),
+  );
+}
+
+export function hasColumn(
+  db: DatabaseSync,
+  table: string,
+  column: string,
+): boolean {
+  assertIdentifier(column, "列");
+  return tableColumns(db, table).has(column);
+}
+
+export function readProjectedRows<T extends SqliteRow = SqliteRow>(
+  db: DatabaseSync,
+  table: string,
+  desiredColumns: readonly string[],
+  extraWhere?: string,
+): T[] {
+  const columns = tableColumns(db, table);
+  const projected = desiredColumns.filter((column) => {
+    assertIdentifier(column, "列");
+    return columns.has(column);
+  });
+  if (projected.length === 0) {
+    return [];
+  }
+  const where = extraWhere ? ` WHERE ${extraWhere}` : "";
+  const selectedColumns = projected
+    .map((column) => quotedIdentifier(column, "列"))
+    .join(", ");
+  return readRows<T>(
+    db,
+    `SELECT ${selectedColumns} FROM ${quotedIdentifier(table, "表")}${where}`,
+  );
+}
+
 export function hasTable(db: DatabaseSync, table: string): boolean {
   return (
     readRows(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", [

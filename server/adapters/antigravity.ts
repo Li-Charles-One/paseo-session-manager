@@ -3,16 +3,14 @@ import path from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import type { CliSession } from "../../shared/session-contracts";
 import {
-  findPaseoAgent,
   normalizeTimestampToIso,
-  rootAgentIdFor,
-  sanitizeMetadata,
   type AdapterOperationResult,
   type AdapterRuntime,
   type CliSessionAdapter,
   runtimeCommandRunner,
 } from "./types";
-import { readRowsIfTable, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
+import { mapWithConcurrency } from "../concurrency";
+import { readProjectedRows, sqliteFileBytes, withSqliteReadOnly } from "../sqlite-ro";
 import {
   assertSafeSessionId,
   invokeCommand,
@@ -45,6 +43,10 @@ async function fileBytes(file: string): Promise<number> {
 }
 
 async function dirBytes(dir: string): Promise<number> {
+  const dirStat = await fs.promises.stat(dir).catch(() => undefined);
+  if (!dirStat?.isDirectory()) {
+    return 0;
+  }
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -52,17 +54,15 @@ async function dirBytes(dir: string): Promise<number> {
     return 0;
   }
 
-  let total = 0;
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) {
-      continue;
-    }
-    const child = path.join(dir, entry.name);
-    total += entry.isDirectory()
-      ? await dirBytes(child)
-      : await fileBytes(child);
-  }
-  return total;
+  return (await Promise.all(
+    entries.map((entry) => {
+      if (entry.isSymbolicLink()) {
+        return Promise.resolve(0);
+      }
+      const child = path.join(dir, entry.name);
+      return entry.isDirectory() ? dirBytes(child) : fileBytes(child);
+    }),
+  )).reduce((sum, bytes) => sum + bytes, 0);
 }
 
 async function hasTitleMarker(file: string): Promise<boolean> {
@@ -86,24 +86,14 @@ async function hasTitleMarker(file: string): Promise<boolean> {
 }
 
 async function antigravitySessionBytes(home: string, id: string): Promise<number> {
-  return (
-    (await fileBytes(path.join(home, "conversations", `${id}.db`))) +
-    (await fileBytes(path.join(home, "conversations", `${id}.db-wal`))) +
-    (await fileBytes(path.join(home, "conversations", `${id}.db-shm`))) +
-    (await dirBytes(path.join(home, "brain", id))) +
-    (await fileBytes(path.join(home, "annotations", `${id}.pbtxt`)))
-  );
-}
-
-function parseWorkspaceUris(value: unknown): unknown {
-  if (typeof value !== "string") {
-    return value;
-  }
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    return value;
-  }
+  const bytes = await Promise.all([
+    fileBytes(path.join(home, "conversations", `${id}.db`)),
+    fileBytes(path.join(home, "conversations", `${id}.db-wal`)),
+    fileBytes(path.join(home, "conversations", `${id}.db-shm`)),
+    dirBytes(path.join(home, "brain", id)),
+    fileBytes(path.join(home, "annotations", `${id}.pbtxt`)),
+  ]);
+  return bytes.reduce((sum, value) => sum + value, 0);
 }
 
 export { normalizeTimestampToIso } from "./types";
@@ -206,7 +196,6 @@ export const antigravityAdapter: CliSessionAdapter = {
   async scan(ctx) {
     const home = ctx.paths.antigravityHome;
     const dbFile = path.join(home, "conversation_summaries.db");
-    const result: CliSession[] = [];
     const rows: AntigravityRow[] = [];
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
 
@@ -214,24 +203,20 @@ export const antigravityAdapter: CliSessionAdapter = {
       try {
         await withSqliteReadOnly(dbFile, (db) => {
           rows.push(
-            ...readRowsIfTable<AntigravityRow>(
+            ...readProjectedRows<AntigravityRow>(
               db,
               "conversation_summaries",
-              `
-                SELECT conversation_id,
-                       title,
-                       preview,
-                       step_count,
-                       last_modified_time,
-                       workspace_uris,
-                       status,
-                       parent_conversation_id,
-                       spawner_conversation_id,
-                       non_top_level,
-                       not_fully_idle,
-                       killed
-                FROM conversation_summaries
-              `,
+              [
+                "conversation_id",
+                "title",
+                "step_count",
+                "last_modified_time",
+                "status",
+                "parent_conversation_id",
+                "spawner_conversation_id",
+                "non_top_level",
+                "not_fully_idle",
+              ],
             ),
           );
         });
@@ -244,15 +229,14 @@ export const antigravityAdapter: CliSessionAdapter = {
       databaseBytes: await sqliteFileBytes(dbFile),
     });
 
-    for (const row of rows) {
+    return mapWithConcurrency(rows, 16, async (row): Promise<CliSession | undefined> => {
       const id = stringValue(row.conversation_id);
       if (!id) {
-        continue;
+        return undefined;
       }
       const parentCliSessionId =
         stringValue(row.parent_conversation_id) ??
         stringValue(row.spawner_conversation_id);
-      const paseo = findPaseoAgent(ctx.paseo.agents, "antigravity", id);
       const native =
         numberValue(row.non_top_level) === 1 || Boolean(parentCliSessionId);
       const transcript = path.join(
@@ -267,9 +251,7 @@ export const antigravityAdapter: CliSessionAdapter = {
       const titleHelper =
         stepCount === 2 && (await hasTitleMarker(transcript));
       let category: CliSession["category"];
-      if (paseo) {
-        category = paseo.archivedAt ? "paseo_archived" : "paseo_active";
-      } else if (native) {
+      if (native) {
         category = "native_subagent";
       } else if (stepCount === 0) {
         category = "empty_shell";
@@ -280,33 +262,28 @@ export const antigravityAdapter: CliSessionAdapter = {
       }
 
       const conversationBytes =
-        (await fileBytes(path.join(home, "conversations", `${id}.db`))) +
-        (await fileBytes(path.join(home, "conversations", `${id}.db-wal`))) +
-        (await fileBytes(path.join(home, "conversations", `${id}.db-shm`))) +
-        (await dirBytes(path.join(home, "brain", id))) +
-        (await fileBytes(path.join(home, "annotations", `${id}.pbtxt`)));
-      const metadata = sanitizeMetadata({
-        conversation_id: row.conversation_id,
-        preview: row.preview,
-        step_count: row.step_count,
-        last_modified_time: row.last_modified_time,
-        workspace_uris: parseWorkspaceUris(row.workspace_uris),
-        status: row.status,
-        parent_conversation_id: row.parent_conversation_id,
-        spawner_conversation_id: row.spawner_conversation_id,
-        non_top_level: row.non_top_level,
-        not_fully_idle: row.not_fully_idle,
-        killed: row.killed,
-      });
+        await antigravitySessionBytes(home, id);
+      const status = stringValue(row.status);
+      const notFullyIdle =
+        row.not_fully_idle === 1 ||
+        row.not_fully_idle === "1" ||
+        row.not_fully_idle === 1n ||
+        (row.not_fully_idle as unknown) === true;
+      const metadata =
+        status === "CASCADE_RUN_STATUS_RUNNING" ||
+        notFullyIdle
+          ? {
+              ...(status ? { status } : {}),
+              not_fully_idle: notFullyIdle ? 1 : 0,
+            }
+          : undefined;
 
-      result.push({
+      return {
         id,
         provider: "antigravity",
         title: stringValue(row.title),
         category,
         parentCliSessionId,
-        paseoAgentId: paseo?.id,
-        paseoRootAgentId: rootAgentIdFor(ctx.paseo, paseo?.id),
         stepCount,
         archived: false,
         bytes: conversationBytes,
@@ -315,8 +292,7 @@ export const antigravityAdapter: CliSessionAdapter = {
         protected: false,
         protectionReasons: [],
         metadata,
-      });
-    }
-    return result;
+      } as CliSession;
+    }).then((sessions) => sessions.filter((session): session is CliSession => Boolean(session)));
   },
 };
