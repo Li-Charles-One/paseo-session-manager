@@ -1187,3 +1187,54 @@ test("Codex disk cleanup rejects a symlink home without exposing its path", asyn
   assert.equal((result?.succeededIds ?? []).length, 0);
   assert.equal((result?.failedIds?.[0]?.error ?? "").includes(paths.codexHome), false);
 });
+
+test("Codex ignores stale local_thread_catalog-only rows while enriching indexed and disk-orphan sessions", async () => {
+  const paths = fixture();
+  const indexedId = "12121212-1212-4121-8121-121212121212";
+  const stateGhostId = "13131313-1313-4131-8131-131313131313";
+  const diskOrphanId = "23232323-2323-4232-8232-232323232323";
+  const staleCatalogId = "34343434-3434-4343-8343-343434343434";
+  const remoteCatalogId = "45454545-4545-4454-8454-454545454545";
+
+  const stateDb = createDatabase(
+    path.join(paths.codexHome, "state_5.sqlite"),
+    "CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER);",
+  );
+  const indexedFile = path.join(paths.codexHome, "sessions", `rollout-2026-12-26T10-00-00-${indexedId}.jsonl`);
+  fs.mkdirSync(path.dirname(indexedFile), { recursive: true });
+  fs.writeFileSync(indexedFile, "{}");
+  stateDb.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(indexedId, indexedFile, 0);
+  stateDb.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(stateGhostId, path.join(paths.codexHome, "sessions", "missing.jsonl"), 0);
+  stateDb.close();
+
+  const orphanFile = path.join(paths.codexHome, "sessions", `rollout-2026-12-26T10-05-00-${diskOrphanId}.jsonl`);
+  fs.writeFileSync(orphanFile, "{}");
+
+  const catalogDb = createDatabase(
+    path.join(paths.codexHome, "sqlite", "codex.db"),
+    "CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, display_title TEXT, cwd TEXT, source_kind TEXT, missing_candidate INTEGER);",
+  );
+  catalogDb.prepare("INSERT INTO local_thread_catalog VALUES (?, ?, ?, ?, ?, ?)").run("local", indexedId, "Indexed Title", "/work/indexed", "vscode", 0);
+  catalogDb.prepare("INSERT INTO local_thread_catalog VALUES (?, ?, ?, ?, ?, ?)").run("chatgpt:remote", indexedId, "Remote Override Should Be Ignored", "/remote", "vscode", 0);
+  catalogDb.prepare("INSERT INTO local_thread_catalog VALUES (?, ?, ?, ?, ?, ?)").run("local", diskOrphanId, "Orphan Title", "/work/orphan", "vscode", 1);
+  catalogDb.prepare("INSERT INTO local_thread_catalog VALUES (?, ?, ?, ?, ?, ?)").run("local", staleCatalogId, "Stale Deleted Chat", "/work/stale", "vscode", 1);
+  catalogDb.prepare("INSERT INTO local_thread_catalog VALUES (?, ?, ?, ?, ?, ?)").run("chatgpt:remote", remoteCatalogId, "Remote Cloud Chat", "/remote/cloud", "vscode", 0);
+  catalogDb.close();
+
+  const sessions = await codexAdapter.scan({ paths, warnings: [] });
+  assert.deepEqual(
+    sessions.map((item) => item.id).sort(),
+    [indexedId, stateGhostId, diskOrphanId].sort(),
+  );
+  const indexed = sessions.find((item) => item.id === indexedId);
+  assert.equal(indexed?.title, "Indexed Title");
+  assert.equal(indexed?.sourceClient, "VS Code / IDE");
+  const stateGhost = sessions.find((item) => item.id === stateGhostId);
+  assert.equal(stateGhost?.category, "ghost_record");
+  const orphan = sessions.find((item) => item.id === diskOrphanId);
+  assert.equal(orphan?.category, "orphan_files");
+  assert.equal(orphan?.title, "Orphan Title");
+  assert.equal(orphan?.cwd, "/work/orphan");
+  assert.equal(orphan?.sourceClient, "VS Code / IDE");
+  assert.equal(orphan?.metadata?.diskOnly, true);
+});

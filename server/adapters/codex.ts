@@ -419,31 +419,6 @@ async function verifyCodexSessionAbsent(
       }
     }
 
-    const catalogDb = path.join(codexHome, "sqlite", "codex.db");
-    const catalogStat = await fs.promises.lstat(catalogDb).catch((error) => {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
-      throw error;
-    });
-    if (catalogStat) {
-      if (catalogStat.isSymbolicLink() || !catalogStat.isFile()) {
-        return false;
-      }
-      const catalogCheck = await withSqliteReadOnlyDetailed(catalogDb, (db) => {
-        if (!hasTableWithColumns(db, "local_thread_catalog", ["thread_id"])) {
-          return false;
-        }
-        const rows = readRows<CodexRow>(
-          db,
-          `SELECT 1 AS "found" FROM "local_thread_catalog" WHERE lower("thread_id") = lower(?) LIMIT 1`,
-          [safeId],
-        );
-        return rows.length > 0;
-      });
-      if (catalogCheck.immutableFallback || catalogCheck.value) {
-        return false;
-      }
-    }
-
     const targetLower = safeId.toLowerCase();
     for (const directory of ["sessions", "archived_sessions"]) {
       const root = path.join(codexHome, directory);
@@ -580,22 +555,25 @@ export const codexAdapter: CliSessionAdapter = {
       if (catalogStat) {
         try {
           const detailed = await withSqliteReadOnlyDetailed(catalogDb, (db) => ({
-            catalog: readProjectedRows<CodexRow>(db, "local_thread_catalog", ["thread_id", "display_title", "cwd", "source_kind", "thread_source", "originator", "source_created_at", "source_updated_at"]),
+            catalog: readProjectedRows<CodexRow>(db, "local_thread_catalog", ["host_id", "thread_id", "display_title", "cwd", "source_kind", "thread_source", "originator", "source_created_at", "source_updated_at"]),
             turns: readProjectedRows<CodexRow>(db, "active_chat_turns", ["thread_id", "observed_at_ms"]),
           }));
           for (const row of detailed.value.catalog) {
-            const id = stringValue(row.thread_id); if (id) catalog.set(id, row);
+            const hostId = stringValue(row.host_id);
+            if (hostId && hostId !== "local") continue;
+            const id = stringValue(row.thread_id);
+            if (id) catalog.set(id.toLowerCase(), row);
           }
           for (const row of detailed.value.turns) {
             const id = stringValue(row.thread_id); if (!id) continue;
             const raw = numberValue(row.observed_at_ms);
             const observed = raw === undefined ? Date.now() : raw < 1e12 ? raw * 1000 : raw;
-            if (Math.abs(Date.now() - observed) <= 2 * 60 * 60 * 1000) activeTurns.add(id);
+            if (Math.abs(Date.now() - observed) <= 2 * 60 * 60 * 1000) activeTurns.add(id.toLowerCase());
           }
           if (detailed.immutableFallback) ctx.warnings.push("Codex 辅助数据库使用 WAL 回退只读快照，保留运行态保护记录");
         } catch (error) { ctx.warnings.push(`Codex 辅助数据库读取失败: ${String(error)}`); }
       }
-      return { catalog, activeTurns, catalogStat };
+      return { catalog, activeTurns };
     })();
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
     let indexReadable = false;
@@ -620,7 +598,7 @@ export const codexAdapter: CliSessionAdapter = {
         }
       } catch (error) { ctx.warnings.push(`Codex 数据库读取失败: ${String(error)}`); }
     }
-    const { catalog, activeTurns, catalogStat } = await catalogPromise;
+    const { catalog, activeTurns } = await catalogPromise;
     const stateIds = new Set(rows.map((row) => stringValue(row.id)?.toLowerCase()).filter((id): id is string => Boolean(id)));
     const diskFiles = indexReadable ? await discoverDiskJsonl(ctx.paths.codexHome, stateIds) : [];
     const diskById = new Map<string, DiskJsonl>();
@@ -646,7 +624,8 @@ export const codexAdapter: CliSessionAdapter = {
     const childIds = new Set(parentByChild.keys());
     const sessions = await mapWithConcurrency(rows, 16, async (row): Promise<CliSession | undefined> => {
       const id = stringValue(row.id); if (!id) return undefined;
-      const source = sourceById.get(id); const catalogRow = catalog.get(id) ?? catalog.get(id.toLowerCase()); const disk = diskById.get(id.toLowerCase());
+      const lowerId = id.toLowerCase();
+      const source = sourceById.get(id); const catalogRow = catalog.get(lowerId); const disk = diskById.get(lowerId);
       const rolloutPath = stringValue(row.rollout_path);
       const diskBytes = rolloutPath ? diskByPath.get(path.resolve(rolloutPath)) : undefined;
       const sessionRecord = diskBytes === undefined ? await sessionRecordSize(rolloutPath) : { bytes: diskBytes, missing: false };
@@ -665,7 +644,7 @@ export const codexAdapter: CliSessionAdapter = {
       const threadSource = row.thread_source ?? catalogRow?.thread_source;
       const metadata: Record<string, unknown> = {};
       if (missing) metadata.rolloutMissing = true;
-      if (activeTurns.has(id)) metadata.activeTurn = true;
+      if (activeTurns.has(lowerId)) metadata.activeTurn = true;
       return {
         id, provider: "codex", title: stringValue(row.title) ?? stringValue(row.name) ?? stringValue(catalogRow?.display_title), category,
         subCategory: sourceIndicates(row.source, "guardian") || source?.type === "guardian" ? "guardian" : undefined,
@@ -675,15 +654,31 @@ export const codexAdapter: CliSessionAdapter = {
         sourceClient: sourceClientFor(originator, sourceKind, threadSource), installed: Boolean(dbExists), protected: false, protectionReasons: [], ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
       } as CliSession;
     }).then((values) => values.filter((session): session is CliSession => Boolean(session)));
-    for (const [id, catalogRow] of catalog) {
-      if (stateIds.has(id.toLowerCase())) continue;
-      const disk = diskById.get(id.toLowerCase());
-      sessions.push({ id, provider: "codex", category: disk ? "orphan_files" : "ghost_record", title: stringValue(catalogRow.display_title), cwd: stringValue(catalogRow.cwd), bytes: disk?.bytes ?? 0, archived: Boolean(disk?.archived), sourceClient: sourceClientFor(catalogRow.originator, catalogRow.source_kind, catalogRow.thread_source), createdAt: normalizeTimestampToIso(catalogRow.source_created_at), updatedAt: normalizeTimestampToIso(catalogRow.source_updated_at), installed: Boolean(catalogStat), protected: false, protectionReasons: [], metadata: { ...(disk ? { diskOnly: true } : { rolloutMissing: true, catalogOnly: true }), ...(activeTurns.has(id) ? { activeTurn: true } : {}) } });
-    }
-    for (const disk of diskFiles) {
-      if (stateIds.has(disk.id.toLowerCase()) || catalog.has(disk.id) || catalog.has(disk.id.toLowerCase())) continue;
+    for (const disk of diskById.values()) {
+      const lowerId = disk.id.toLowerCase();
+      if (stateIds.has(lowerId)) continue;
+      const catalogRow = catalog.get(lowerId);
       const header = disk.header;
-      sessions.push({ id: disk.id, provider: "codex", category: "orphan_files", title: stringValue(header.title), cwd: stringValue(header.cwd), bytes: disk.bytes, archived: disk.archived, createdAt: normalizeTimestampToIso(header.timestamp), updatedAt: normalizeTimestampToIso(header.timestamp), sourceClient: sourceClientFor(header.originator, header.source, header.thread_source), installed: Boolean(dbExists), protected: false, protectionReasons: [], metadata: { diskOnly: true, ...(activeTurns.has(disk.id) ? { activeTurn: true } : {}) } });
+      sessions.push({
+        id: disk.id,
+        provider: "codex",
+        category: "orphan_files",
+        title: stringValue(catalogRow?.display_title) ?? stringValue(header.title),
+        cwd: stringValue(catalogRow?.cwd) ?? stringValue(header.cwd),
+        bytes: disk.bytes,
+        archived: disk.archived,
+        createdAt: normalizeTimestampToIso(catalogRow?.source_created_at) ?? normalizeTimestampToIso(header.timestamp),
+        updatedAt: normalizeTimestampToIso(catalogRow?.source_updated_at) ?? normalizeTimestampToIso(header.timestamp),
+        sourceClient: sourceClientFor(
+          catalogRow?.originator ?? header.originator,
+          catalogRow?.source_kind ?? header.source,
+          catalogRow?.thread_source ?? header.thread_source,
+        ),
+        installed: Boolean(dbExists),
+        protected: false,
+        protectionReasons: [],
+        metadata: { diskOnly: true, ...(activeTurns.has(lowerId) ? { activeTurn: true } : {}) },
+      });
     }
     return sessions;
   },

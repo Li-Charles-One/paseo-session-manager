@@ -1670,4 +1670,21 @@ test("Codex 删除退出码 1 后仅当主库与磁盘均确认已消失才按�
   });
   assert.deepEqual(preReadFailResult?.succeededIds, []);
   assert.equal(preReadFailResult?.failedIds?.length, 1);
+
+  // Case 7: stale row in Codex Desktop's read-only cache (sqlite/codex.db local_thread_catalog) does NOT block absence confirmation when state_5.sqlite and disk are clean.
+  const staleCachePaths = fixturePaths();
+  const staleStateDb = new DatabaseSync(path.join(staleCachePaths.codexHome, "state_5.sqlite"));
+  staleStateDb.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER);");
+  staleStateDb.close();
+  fs.mkdirSync(path.join(staleCachePaths.codexHome, "sqlite"), { recursive: true });
+  const staleCatalogDb = new DatabaseSync(path.join(staleCachePaths.codexHome, "sqlite", "codex.db"));
+  staleCatalogDb.exec("CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, missing_candidate INTEGER);");
+  staleCatalogDb.prepare("INSERT INTO local_thread_catalog VALUES (?, ?, ?)").run("local", goneId, 1);
+  staleCatalogDb.close();
+  const staleCacheResult = await codexAdapter.deleteSessions?.([goneId], {
+    paths: staleCachePaths,
+    runner: failingRunner,
+  });
+  assert.deepEqual(staleCacheResult?.succeededIds, [goneId]);
+  assert.deepEqual(staleCacheResult?.failedIds ?? [], []);
 });
