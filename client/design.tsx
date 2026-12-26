@@ -53,18 +53,19 @@ export function SectionEyebrow({
   trailing?: ReactNode;
 }) {
   return (
-    <View style={[styles.rowBetween, { marginBottom: UI_SPACE.sm }]}>
+    <View style={[styles.rowBetween, { marginBottom: UI_SPACE.sm }, trailing ? { flexWrap: "wrap" } : null]}>
       <Text
-        style={{
+        style={[{
           color: theme.colors.foregroundMuted,
           fontSize: theme.fontSize?.sm ?? 12,
           fontWeight: "600",
           letterSpacing: 0.2,
-        }}
+        }, trailing ? { flex: 1, flexShrink: 1 } : null]}
+        numberOfLines={2}
       >
         {title}
       </Text>
-      {trailing}
+      {trailing ? <View style={{ flexShrink: 0 }}>{trailing}</View> : null}
     </View>
   );
 }
@@ -73,15 +74,17 @@ export function SurfacePanel({
   theme,
   children,
   padding = 0,
+  backgroundColor,
 }: {
   theme: DesignTheme;
   children: ReactNode;
   padding?: number;
+  backgroundColor?: string;
 }) {
   return (
     <View
       style={{
-        backgroundColor: theme.colors.surface1,
+        backgroundColor: backgroundColor ?? theme.colors.surface1,
         borderColor: withAlpha(theme.colors.border, 0.7),
         borderRadius: UI_RADIUS.lg,
         borderWidth: 1,
@@ -237,36 +240,6 @@ export function CheckboxButton({
   );
 }
 
-export function MetricCard({
-  theme,
-  label,
-  value,
-  detail,
-  tone = "neutral",
-  icon,
-  compact = false,
-}: {
-  theme: DesignTheme;
-  label: string;
-  value: string;
-  detail: string;
-  tone?: "neutral" | "success" | "warning" | "danger" | "accent";
-  icon?: string;
-  compact?: boolean;
-}) {
-  const color = semanticColor(theme, tone);
-  return (
-    <View style={[styles.metricCard, compact ? { flex: 0, width: "100%" } : null, { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border }]}>
-      <View style={styles.rowBetween}>
-        <Text style={[styles.label, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{label}</Text>
-        {icon ? <Icon name={icon} size={18} color={color} /> : null}
-      </View>
-      <Text style={[styles.metricValue, TABULAR_NUMS, { color, fontSize: theme.fontSize?.["2xl"] ?? 24 }]}>{value}</Text>
-      <Text style={[styles.detail, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{detail}</Text>
-    </View>
-  );
-}
-
 export function ToneBadge({
   theme,
   children,
@@ -353,21 +326,6 @@ export function EmptyBanner({ theme, children }: { theme: DesignTheme; children:
   return <View style={[styles.empty, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}><Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 }}>{children}</Text></View>;
 }
 
-export function SectionCard({ theme, title, subtitle, children, trailing }: { theme: DesignTheme; title: string; subtitle?: string; children: ReactNode; trailing?: ReactNode }) {
-  return (
-    <View style={[styles.section, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
-      <View style={styles.rowBetween}>
-        <View style={styles.flex}>
-          <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.lg ?? 16, fontWeight: "700" }}>{title}</Text>
-          {subtitle ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 4 }}>{subtitle}</Text> : null}
-        </View>
-        {trailing}
-      </View>
-      <View style={styles.sectionBody}>{children}</View>
-    </View>
-  );
-}
-
 export function shortPath(value?: string): string {
   if (!value) return "目录未知";
   if (value.length <= 38) return value;
@@ -389,13 +347,6 @@ export const styles = StyleSheet.create({
   row: { flexDirection: "row", alignItems: "center", gap: 8 },
   rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   flex: { flex: 1 },
-  metricGrid: { flexDirection: "row", gap: 12, flexWrap: "wrap" },
-  metricCard: { minWidth: 180, flex: 1, borderWidth: 1, borderRadius: 12, padding: 14, gap: 8 },
-  metricValue: { fontWeight: "800" },
-  label: { fontWeight: "600" },
-  detail: { lineHeight: 18 },
-  section: { borderWidth: 1, borderRadius: 12, padding: 16, marginBottom: 12 },
-  sectionBody: { marginTop: 14, gap: 10 },
   actionButton: { minHeight: 34, borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 },
   chip: { borderWidth: 1, borderRadius: 18, paddingHorizontal: 12, paddingVertical: 7 },
   badge: { alignSelf: "flex-start", borderWidth: 1, borderRadius: UI_RADIUS.pill, paddingHorizontal: 8, paddingVertical: 3, flexDirection: "row", alignItems: "center", gap: 4 },

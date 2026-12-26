@@ -6,7 +6,7 @@ import {
   useSettings,
   type PluginScreenProps,
 } from "@getpaseo/plugin/client";
-import { ActionButton, SectionCard, SegmentedTabs, ToneBadge, styles, withAlpha } from "./design";
+import { ActionButton, SurfacePanel, SegmentedTabs, ToneBadge, styles, withAlpha } from "./design";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatRelativeTimeZh,
@@ -18,7 +18,7 @@ import {
 import { CleanupModal } from "./cleanup-modal";
 import { OverviewTab } from "./overview-tab";
 import { PaseoTab } from "./paseo-tab";
-import { CliTab } from "./cli-tab";
+import { CliTab, type CliKindFilter } from "./cli-tab";
 
 export function SessionManagerScreen({ theme, layout, host, navigation }: PluginScreenProps) {
   const scan = useRpc(scanSessionsRpc);
@@ -27,6 +27,8 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
   const settings = useSettings(sessionManagerSettings);
   const [tab, setTab] = useState<"overview" | "paseo" | "cli">("overview");
   const [cliProvider, setCliProvider] = useState<CliProviderId | undefined>();
+  const [cliKind, setCliKind] = useState<CliKindFilter>("all");
+  const [cliNavToken, setCliNavToken] = useState(0);
   const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(null);
   const [selectionResetToken, setSelectionResetToken] = useState(0);
   const inventoryQuery = useQuery({
@@ -50,16 +52,18 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
     }
     return (
       <View style={[styles.page, { backgroundColor: theme.colors.surface0 }]}>
-        <SectionCard theme={theme} title="暂时读不到会话">
+        <SurfacePanel theme={theme} padding={16}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 }}>扫描没有完成，可以稍后重试。原有数据不会被改动。</Text>
           <ActionButton theme={theme} label={inventoryQuery.isFetching ? "正在重新扫描…" : "重新扫描"} variant="tinted" disabled={inventoryQuery.isFetching} onPress={refresh} />
-        </SectionCard>
+        </SurfacePanel>
       </View>
     );
   }
   const values = settings.status === "ready" ? settings.values : { cascadeDeleteCli: true, showSidebarBadge: true, includeJunkInOneClick: true };
-  const openCli = (provider?: string) => {
-    setCliProvider(provider as CliProviderId | undefined);
+  const openCli = (provider?: CliProviderId, kind?: CliKindFilter) => {
+    setCliProvider(provider);
+    setCliKind(kind ?? "all");
+    setCliNavToken((value) => value + 1);
     setTab("cli");
   };
   return (
@@ -81,7 +85,15 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
               theme={theme}
               compact={layout.compact}
               value={tab}
-              onChange={(value) => setTab(value as typeof tab)}
+              onChange={(value) => {
+                const nextTab = value as typeof tab;
+                if (nextTab === "cli") {
+                  setCliProvider(undefined);
+                  setCliKind("all");
+                  setCliNavToken((current) => current + 1);
+                }
+                setTab(nextTab);
+              }}
               items={[
                 { id: "overview", label: "概览" },
                 { id: "paseo", label: "Paseo 会话", count: inventory.paseoAgents.length },
@@ -127,6 +139,8 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
                 selectionResetToken={selectionResetToken}
                 onCleanup={setCleanupRequest}
                 initialProvider={cliProvider}
+                initialKind={cliKind}
+                navigationToken={cliNavToken}
               />
             )}
           </View>

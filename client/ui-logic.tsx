@@ -61,6 +61,16 @@ export function canSelectProtectedItem(protectedItem: boolean): boolean {
   return !protectedItem;
 }
 
+export function sourceClientLabel(sourceClient?: string): string | undefined {
+  if (sourceClient === undefined) return undefined;
+  const value = sourceClient.trim();
+  if (/paseo.*(?:已删|orphan)/i.test(value)) return "Paseo 已删";
+  if (/codex.*(?:desktop|桌面)/i.test(value)) return "Codex 桌面端";
+  if (/vscode|ide|cursor|windsurf/i.test(value)) return "VS Code / IDE";
+  if (/disk|孤儿|无索引/i.test(value)) return "磁盘孤儿残留";
+  return value;
+}
+
 export function resolveEffectiveCascade(
   open: boolean,
   request: CleanupRequest | null | undefined,

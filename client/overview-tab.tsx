@@ -3,6 +3,7 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import type {
   CleanupRequest,
+  CliProviderId,
   SessionInventorySnapshot,
 } from "../shared/session-contracts";
 import { cliProviderLabel, formatBytes } from "../shared/session-contracts";
@@ -19,12 +20,13 @@ import {
 } from "./design";
 import type { DesignTheme } from "./design";
 import { oneClickCleanupPreset } from "./ui-logic";
+import type { CliKindFilter } from "./cli-tab";
 
 interface OverviewTabProps extends Pick<PluginHostProps, "theme" | "layout"> {
   inventory: SessionInventorySnapshot;
   includeJunkInOneClick: boolean;
   onCleanupRequest(request: CleanupRequest): void;
-  onOpenCli(provider?: string): void;
+  onOpenCli(provider?: CliProviderId, kind?: CliKindFilter): void;
 }
 
 export function OverviewTab({
@@ -43,7 +45,6 @@ export function OverviewTab({
     .filter((session) => session.category === "paseo_orphan" && !session.protected)
     .map((session) => ({ provider: session.provider, sessionId: session.id }));
   const providerBytes = inventory.providers.reduce((sum, provider) => sum + provider.totalBytes, 0);
-  const providerForStandalone = inventory.cliSessions.find((session) => session.category === "standalone_cli")?.provider;
 
   return (
     <View style={{ gap: layout.compact ? 16 : 20 }}>
@@ -142,7 +143,7 @@ export function OverviewTab({
                 </View>
                 <View style={layout.compact ? styles.rowBetween : styles.row}>
                   <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{summary.standaloneCliCount} 条 · {formatBytes(summary.standaloneCliBytes)}</Text>
-                  <ActionButton theme={theme} label="查看" trailingIcon="ChevronRight" variant="ghost" size="sm" onPress={() => onOpenCli(providerForStandalone)} />
+                  <ActionButton theme={theme} label="查看" trailingIcon="ChevronRight" variant="ghost" size="sm" onPress={() => onOpenCli(undefined, "standalone")} />
                 </View>
               </View>
             </>

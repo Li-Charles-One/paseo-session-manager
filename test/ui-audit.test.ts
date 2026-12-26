@@ -10,6 +10,7 @@ import {
   oneClickCleanupPreset,
   resolveEffectiveCascade,
   normalizeStorageSegments,
+  sourceClientLabel,
   uniqueProtectionLabels,
   withAlpha,
 } from "../client/ui-logic";
@@ -113,6 +114,10 @@ test("client cleanup logic maps settings and protects selection state", () => {
   assert.equal(oneClickCleanupPreset(false), "archived_paseo");
   assert.equal(canSelectProtectedItem(true), false);
   assert.equal(canSelectProtectedItem(false), true);
+  assert.equal(sourceClientLabel("Paseo"), "Paseo");
+  assert.equal(sourceClientLabel("Paseo 已删"), "Paseo 已删");
+  assert.equal(sourceClientLabel("Codex"), "Codex");
+  assert.equal(sourceClientLabel("Codex 桌面端"), "Codex 桌面端");
 
   const first = cliSelectionKey("codex", "same-id");
   const second = cliSelectionKey("claude", "same-id");
@@ -129,6 +134,18 @@ test("client cleanup logic maps settings and protects selection state", () => {
   const paseoSource = fs.readFileSync(path.join(clientRoot, "paseo-tab.tsx"), "utf8");
   assert.match(paseoSource, /cascadeDeleteCli:\s*defaultCascadeDeleteCli/);
   assert.match(paseoSource, /presetRequest\("paseo_tree",\s*defaultCascadeDeleteCli\)/);
+  assert.equal(paseoSource.includes("显示更多（剩余"), true);
+  assert.equal(paseoSource.includes("name=\"Lock\""), true);
+  const cliSource = fs.readFileSync(path.join(clientRoot, "cli-tab.tsx"), "utf8");
+  assert.equal(cliSource.includes("export type CliKindFilter"), true);
+  assert.equal(cliSource.includes("initialKind"), true);
+  assert.equal(cliSource.includes("sourceClient"), true);
+  assert.equal(cliSource.includes("显示更多（剩余"), true);
+  assert.equal(cliSource.includes("☐"), false);
+  assert.equal(cliSource.includes("☑"), false);
+  const designSource = fs.readFileSync(path.join(clientRoot, "design.tsx"), "utf8");
+  assert.equal(designSource.includes("MetricCard"), false);
+  assert.equal(designSource.includes("SectionCard"), false);
 });
 
 test("cleanup preview keeps cascade state request-bound and exposes CLI details", () => {
@@ -162,9 +179,11 @@ test("cleanup preview keeps cascade state request-bound and exposes CLI details"
     path.join(clientRoot, "cleanup-modal.tsx"),
     "utf8",
   );
-  assert.match(cleanupSource, /title="待删明细"/);
+  assert.match(cleanupSource, /待删明细/);
+  assert.match(cleanupSource, /SurfacePanel/);
+  assert.match(cleanupSource, /联动删除底层文件/);
   assert.match(cleanupSource, /targetItems\.slice\(0, 30\)/);
-  assert.match(cleanupSource, /!isCliOnly[\s\S]*title="联动删除底层文件"/);
+  assert.match(cleanupSource, /!isCliOnly[\s\S]*联动删除底层文件/);
 });
 
 test("index client registers and releases every contribution", () => {

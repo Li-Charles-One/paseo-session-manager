@@ -24,7 +24,7 @@ export function SessionManagerSettingsScreen({ theme }: PluginSurfaceProps) {
     void settings.save({ ...settings.values, [key]: value }, settings.revision);
   };
   return (
-    <View style={{ padding: 20, gap: 16 }}>
+    <View style={{ maxWidth: 720, width: "100%", alignSelf: "center", padding: 20, gap: 16 }}>
       <SettingsSection
         title="清理安全设置"
         info="所有运行中和未归档会话永远受到保护。"
@@ -45,7 +45,7 @@ export function SessionManagerSettingsScreen({ theme }: PluginSurfaceProps) {
             disabled={settings.saving}
           />
           <SettingsSwitch
-            label="一键全量大扫除包含空会话壳、自动命名助手与无文件残余"
+            label="一键清理包含空会话壳、命名助手与无索引磁盘残留"
             hint="默认开启。"
             value={settings.values.includeJunkInOneClick}
             onValueChange={(value) => save("includeJunkInOneClick", value)}
