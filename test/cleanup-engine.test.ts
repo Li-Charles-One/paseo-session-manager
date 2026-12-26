@@ -1519,3 +1519,155 @@ test("cleanup preview keeps junk and all-cleanable counts aligned", async () => 
   assert.equal(all.cliTargets.some((target) => target.id === "orphan"), false);
   assert.equal(all.cliTargets.some((target) => target.id === "ghost"), false);
 });
+
+test("Codex 删除按子先于父排序，且环引用不死循环", async () => {
+  const parentId = "11111111-1111-4111-8111-111111111111";
+  const childId = "22222222-2222-4222-8222-222222222222";
+  const grandChildId = "33333333-3333-4333-8333-333333333333";
+  const cycleA = "aaaa1111-1111-4111-8111-111111111111";
+  const cycleB = "bbbb2222-2222-4222-8222-222222222222";
+  const order: string[] = [];
+  const runner: CommandRunnerFunction = async (_command, args) => {
+    order.push(args[2] ?? "");
+    return { stdout: "", stderr: "" };
+  };
+  const result = await codexAdapter.deleteSessions?.([parentId, childId, grandChildId], {
+    runner,
+    sessions: [
+      cliSession(parentId, { provider: "codex", category: "paseo_archived" }),
+      cliSession(childId, { provider: "codex", category: "native_subagent", parentCliSessionId: parentId }),
+      cliSession(grandChildId, { provider: "codex", category: "native_subagent", parentCliSessionId: childId }),
+    ],
+  });
+  assert.deepEqual(order, [grandChildId, childId, parentId]);
+  assert.deepEqual(result?.failedIds ?? [], []);
+  assert.equal(result?.succeededIds?.length, 3);
+
+  const cycleOrder: string[] = [];
+  const cycleResult = await codexAdapter.deleteSessions?.([cycleA, cycleB], {
+    runner: async (_command, args) => {
+      cycleOrder.push(args[2] ?? "");
+      return { stdout: "", stderr: "" };
+    },
+    sessions: [
+      cliSession(cycleA, { provider: "codex", category: "native_subagent", parentCliSessionId: cycleB }),
+      cliSession(cycleB, { provider: "codex", category: "native_subagent", parentCliSessionId: cycleA }),
+    ],
+  });
+  assert.equal(cycleOrder.length, 2);
+  assert.deepEqual(cycleResult?.failedIds ?? [], []);
+  assert.equal(cycleResult?.succeededIds?.length, 2);
+});
+
+test("Codex 删除退出码 1 后仅当主库与磁盘均确认已消失才按已清理处理，并守住外部路径/软链/权限错/大小写孤儿", async () => {
+  const paths = fixturePaths();
+  const goneId = "44444444-4444-4444-8444-444444444444";
+  const stillPresentId = "55555555-5555-4555-8555-555555555555";
+  const externalOnlyId = "66666666-6666-4666-8666-666666666666";
+  const mixedCaseOrphanId = "77777777-7777-4777-8777-777777777777";
+  const dbPath = path.join(paths.codexHome, "state_5.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER);");
+  const stillFile = path.join(paths.codexHome, "sessions", `rollout-2026-12-26T05-28-00-${stillPresentId}.jsonl`);
+  fs.mkdirSync(path.dirname(stillFile), { recursive: true });
+  fs.writeFileSync(stillFile, "{}");
+  const externalFile = path.join(path.dirname(paths.codexHome), `external-${externalOnlyId}.jsonl`);
+  fs.writeFileSync(externalFile, "{}");
+  db.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(stillPresentId, stillFile, 1);
+  db.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(externalOnlyId, externalFile, 1);
+  db.close();
+
+  // Case 1: exit code 1 -> goneId verified absent (succeeds); stillPresentId stays failed; externalOnlyId deletes DB row during CLI call yet leaves external rollout on disk (stays failed!).
+  const failingRunner: CommandRunnerFunction = async (_cmd, args) => {
+    if (args[2] === externalOnlyId) {
+      const wdb = new DatabaseSync(dbPath);
+      wdb.prepare("DELETE FROM threads WHERE id = ?").run(externalOnlyId);
+      wdb.close();
+    }
+    const error = Object.assign(new Error(`Command failed in ${paths.codexHome}`), {
+      code: 1,
+      stderr: "Error: failed to delete session\n",
+    });
+    throw error;
+  };
+  const result = await codexAdapter.deleteSessions?.([goneId, stillPresentId, externalOnlyId], {
+    paths,
+    runner: failingRunner,
+  });
+  assert.deepEqual(result?.succeededIds, [goneId]);
+  assert.deepEqual(
+    (result?.failedIds ?? []).map((item) => item.id),
+    [stillPresentId, externalOnlyId],
+  );
+  assert.match(result?.failedIds?.[0]?.error ?? "", /Codex CLI 无法删除该会话/);
+  assert.equal((result?.failedIds?.[0]?.error ?? "").includes(paths.codexHome), false);
+
+  // Case 2: permission denied in stderr with exit code 1 must NOT be treated as succeeded even when absent.
+  const permDeniedResult = await codexAdapter.deleteSessions?.([goneId], {
+    paths,
+    runner: async () => {
+      throw Object.assign(new Error("failed"), { code: 1, stderr: "Permission denied" });
+    },
+  });
+  assert.deepEqual(permDeniedResult?.succeededIds, []);
+  assert.match(permDeniedResult?.failedIds?.[0]?.error ?? "", /权限不足/);
+
+  // Case 3: missing binary ENOENT must NOT be treated as succeeded.
+  const enoentResult = await codexAdapter.deleteSessions?.([goneId], {
+    paths,
+    runner: async () => {
+      throw Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" });
+    },
+  });
+  assert.deepEqual(enoentResult?.succeededIds, []);
+  assert.match(enoentResult?.failedIds?.[0]?.error ?? "", /未找到 codex 命令/);
+
+  // Case 4: mixed-case UUID resolves diskOnly session and deletes via safeDiskDelete without invoking CLI.
+  const orphanFile = path.join(paths.codexHome, "sessions", `rollout-2026-12-26T05-28-00-${mixedCaseOrphanId}.jsonl`);
+  fs.writeFileSync(orphanFile, "{}");
+  let cliInvoked = 0;
+  const mixedCaseResult = await codexAdapter.deleteSessions?.([mixedCaseOrphanId.toUpperCase()], {
+    paths,
+    runner: async () => {
+      cliInvoked += 1;
+      return { stdout: "", stderr: "" };
+    },
+    sessions: [
+      cliSession(mixedCaseOrphanId, {
+        provider: "codex",
+        category: "orphan_files",
+        metadata: { diskOnly: true },
+      }),
+    ],
+  });
+  assert.equal(cliInvoked, 0);
+  assert.deepEqual(mixedCaseResult?.failedIds ?? [], []);
+  assert.deepEqual(mixedCaseResult?.succeededIds, [mixedCaseOrphanId.toUpperCase()]);
+  assert.equal(fs.existsSync(orphanFile), false);
+
+  // Case 5: nested symlink inside sessions/ prevents verifyCodexSessionAbsent from reporting false success.
+  const externalDir = path.join(path.dirname(paths.codexHome), "symlinked-sub");
+  fs.mkdirSync(externalDir, { recursive: true });
+  fs.symlinkSync(externalDir, path.join(paths.codexHome, "sessions", "linked"), "dir");
+  const symlinkResult = await codexAdapter.deleteSessions?.([goneId], {
+    paths,
+    runner: failingRunner,
+  });
+  assert.deepEqual(symlinkResult?.succeededIds, []);
+  assert.equal(symlinkResult?.failedIds?.length, 1);
+
+  // Case 6: if pre-delete rollout_path read fails (e.g., DB not yet readable before CLI), do NOT falsely mark succeeded even if DB is valid & absent after CLI.
+  const preReadFailPaths = fixturePaths();
+  const preReadDbPath = path.join(preReadFailPaths.codexHome, "state_5.sqlite");
+  const preReadFailResult = await codexAdapter.deleteSessions?.([goneId], {
+    paths: preReadFailPaths,
+    runner: async () => {
+      const created = new DatabaseSync(preReadDbPath);
+      created.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER);");
+      created.close();
+      throw Object.assign(new Error("failed"), { code: 1, stderr: "Error: failed to delete session\n" });
+    },
+  });
+  assert.deepEqual(preReadFailResult?.succeededIds, []);
+  assert.equal(preReadFailResult?.failedIds?.length, 1);
+});
