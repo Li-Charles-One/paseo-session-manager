@@ -23,6 +23,8 @@ const defaultSettings: SessionManagerSettings = {
   includeJunkInOneClick: true,
 };
 
+const SETTINGS_READ_TTL_MS = 1_000;
+
 let scannerModulePromise: Promise<ScannerModule> | undefined;
 let cleanupModulePromise: Promise<CleanupModule> | undefined;
 let scannerModule: ScannerModule | undefined;
@@ -74,35 +76,45 @@ function invalidateLoadedScanner(): void {
 export default function contribute(server: PluginServerContext): () => void {
   const settingsHandle = server.registerSettings(sessionManagerSettings);
   let settings = { ...defaultSettings };
+  let settingsReadAt = 0;
+  let settingsReadPromise: Promise<SessionManagerSettings> | undefined;
   let unsubscribeSettings: (() => void) | undefined;
 
-  if (typeof settingsHandle.read === "function") {
-    void settingsHandle.read().then((state) => {
-      if (state.status === "ready") {
-        settings = { ...defaultSettings, ...state.values };
-      }
-    }).catch(() => undefined);
-  }
+  const applySettings = (state: { status: string; values?: Partial<SessionManagerSettings> }): void => {
+    if (state.status === "ready") {
+      settings = { ...defaultSettings, ...state.values };
+      settingsReadAt = Date.now();
+    }
+  };
+
   if (typeof settingsHandle.subscribe === "function") {
     unsubscribeSettings = settingsHandle.subscribe((state) => {
-      if (state.status === "ready") {
-        settings = { ...defaultSettings, ...state.values };
-      }
+      applySettings(state);
     });
   }
 
   const readSettings = async (): Promise<SessionManagerSettings> => {
-    if (typeof settingsHandle.read === "function") {
-      try {
-        const state = await settingsHandle.read();
-        if (state.status === "ready") {
-          settings = { ...defaultSettings, ...state.values };
-        }
-      } catch {
-        // Keep the last valid settings when the host is temporarily unavailable.
-      }
+    if (Date.now() - settingsReadAt < SETTINGS_READ_TTL_MS) {
+      return settings;
     }
-    return settings;
+    if (typeof settingsHandle.read !== "function") {
+      settingsReadAt = Date.now();
+      return settings;
+    }
+    if (!settingsReadPromise) {
+      settingsReadPromise = (async () => {
+        try {
+          applySettings(await settingsHandle.read());
+        } catch {
+          settingsReadAt = Date.now();
+          // Keep the last valid settings when the host is temporarily unavailable.
+        } finally {
+          settingsReadPromise = undefined;
+        }
+        return settings;
+      })();
+    }
+    return settingsReadPromise;
   };
 
   server.handle(scanSessionsRpc, async (input) =>

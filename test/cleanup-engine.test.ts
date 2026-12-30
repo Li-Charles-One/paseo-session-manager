@@ -1507,10 +1507,17 @@ test("index.server 装配全部 RPC、settings、钩子并可触发懒加载", a
   const hookCleanups: Array<() => void> = [];
   const hookCallbacks: Array<() => Promise<void>> = [];
   const handlers = new Map<string, (input: unknown, context?: unknown) => Promise<unknown>>();
+  let settingsReads = 0;
   const server = {
     registerSettings: () => {
       handles.push("settings");
-      return {};
+      return {
+        read: async () => {
+          settingsReads += 1;
+          return { status: "ready", values: {} };
+        },
+        subscribe: () => () => {},
+      };
     },
     handle: (contract: { name: string }, handler: (input: unknown, context?: unknown) => Promise<unknown>) => {
       handles.push(contract.name);
@@ -1536,6 +1543,17 @@ test("index.server 装配全部 RPC、settings、钩子并可触发懒加载", a
   const scanHandler = handlers.get("session-manager.scan");
   assert.ok(scanHandler);
   await scanHandler({ forceRefresh: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const previewHandler = handlers.get("session-manager.preview-cleanup");
+  assert.ok(previewHandler);
+  const previewRequest = {
+    preset: "custom",
+    cascadeDeleteCli: false,
+    includeNativeSubagents: false,
+  };
+  await previewHandler(previewRequest, {});
+  await previewHandler(previewRequest, {});
+  assert.equal(settingsReads, 1);
   const firstHook = hookCallbacks[0];
   assert.ok(firstHook);
   await firstHook();

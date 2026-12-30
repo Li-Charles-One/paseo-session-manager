@@ -412,6 +412,35 @@ test("A force refresh publishes for same-generation joins and retries after inva
   }
 });
 
+test("Concurrent force refreshes share one scan", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-scan-force-join-"));
+  const paths = scanPaths(root);
+  Object.values(paths).forEach((directory) => fs.mkdirSync(directory, { recursive: true }));
+  let entered!: () => void;
+  let release!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => { entered = resolve; });
+  const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+  let processCalls = 0;
+  const listProcesses = async () => {
+    processCalls += 1;
+    entered();
+    await releasePromise;
+    return "";
+  };
+  try {
+    invalidateScanCache();
+    const first = scanSessions({ paths, forceRefresh: true, callerEnv: {}, listProcesses });
+    await enteredPromise;
+    const second = scanSessions({ paths, forceRefresh: true, callerEnv: {}, listProcesses });
+    release();
+    const [firstSnapshot, secondSnapshot] = await Promise.all([first, second]);
+    assert.equal(processCalls, 1);
+    assert.strictEqual(secondSnapshot, firstSnapshot);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Cleanup write lock serializes work and releases after an exception", async () => {
   const snapshot = SessionInventorySnapshotSchema.parse({
     ...largeSnapshot(),

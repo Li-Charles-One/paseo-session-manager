@@ -57,6 +57,7 @@ const inFlight = new Map<
   string,
   {
     generation: number;
+    forceRefresh: boolean;
     promise: Promise<SessionInventorySnapshot>;
   }
 >();
@@ -769,10 +770,11 @@ async function scanSessionsInternal(
   if (canReadCache && cache && cache.key === key && now - cache.at < ttl) {
     return cache.snapshot;
   }
-  const currentInFlight = canReadCache ? inFlight.get(key) : undefined;
+  const currentInFlight = inFlight.get(key);
   if (
-    canReadCache &&
-    currentInFlight?.generation === generationAtStart
+    (forceRefresh || canReadCache) &&
+    currentInFlight?.generation === generationAtStart &&
+    (!forceRefresh || currentInFlight.forceRefresh)
   ) {
     return currentInFlight.promise;
   }
@@ -793,6 +795,7 @@ async function scanSessionsInternal(
   if (canPublishCache) {
     inFlight.set(key, {
       generation: generationAtStart,
+      forceRefresh,
       promise,
     });
   }

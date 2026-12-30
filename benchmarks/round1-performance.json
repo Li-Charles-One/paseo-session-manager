@@ -1,0 +1,208 @@
+{
+  "capturedAt": "2026-12-30T15:20:40+0800",
+  "baselineCommit": "298784c",
+  "round": "round1",
+  "methodology": {
+    "sameHarness": true,
+    "fixture": "synthetic isolated home with 5 Paseo agent JSON files and 10 Codex SQLite rows",
+    "deleteRunnerLatencyMs": 50,
+    "deleteRunnerTouchesRealSessions": false,
+    "processRssFilter": "/plugin-process.js only",
+    "caveat": "The historical production sample is retained separately. Synthetic scan/delete timings are rerun on both commits and are not substituted for production timings."
+  },
+  "sameHarness": {
+    "forceRefreshScans": {
+      "baseline": [
+        {
+          "elapsedMs": 8.5,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1.4,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1.2,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1.1,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1,
+          "paseo": 5,
+          "cli": 10
+        }
+      ],
+      "round1": [
+        {
+          "elapsedMs": 8.2,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1.5,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1.1,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1,
+          "paseo": 5,
+          "cli": 10
+        },
+        {
+          "elapsedMs": 1,
+          "paseo": 5,
+          "cli": 10
+        }
+      ],
+      "baselineAverageMs": 2.64,
+      "round1AverageMs": 2.56
+    },
+    "mockDelete": {
+      "baseline": {
+        "codex": [
+          {
+            "count": 1,
+            "elapsedMs": 52.2,
+            "calls": 1,
+            "peakConcurrency": 1
+          },
+          {
+            "count": 8,
+            "elapsedMs": 204.2,
+            "calls": 8,
+            "peakConcurrency": 2
+          },
+          {
+            "count": 17,
+            "elapsedMs": 461.5,
+            "calls": 17,
+            "peakConcurrency": 2
+          }
+        ],
+        "opencode": [
+          {
+            "count": 1,
+            "elapsedMs": 51.4,
+            "calls": 1,
+            "peakConcurrency": 1
+          },
+          {
+            "count": 8,
+            "elapsedMs": 205.3,
+            "calls": 8,
+            "peakConcurrency": 2
+          },
+          {
+            "count": 17,
+            "elapsedMs": 461.1,
+            "calls": 17,
+            "peakConcurrency": 2
+          }
+        ]
+      },
+      "round1": {
+        "codex": [
+          {
+            "count": 1,
+            "elapsedMs": 52.1,
+            "calls": 1,
+            "peakConcurrency": 1
+          },
+          {
+            "count": 8,
+            "elapsedMs": 206,
+            "calls": 8,
+            "peakConcurrency": 2
+          },
+          {
+            "count": 17,
+            "elapsedMs": 464.4,
+            "calls": 17,
+            "peakConcurrency": 2
+          }
+        ],
+        "opencode": [
+          {
+            "count": 1,
+            "elapsedMs": 50.2,
+            "calls": 1,
+            "peakConcurrency": 1
+          },
+          {
+            "count": 8,
+            "elapsedMs": 205.9,
+            "calls": 8,
+            "peakConcurrency": 2
+          },
+          {
+            "count": 17,
+            "elapsedMs": 460.4,
+            "calls": 17,
+            "peakConcurrency": 2
+          }
+        ]
+      }
+    },
+    "concurrentForceRefresh": {
+      "baselineProcessCalls": 2,
+      "round1ProcessCalls": 1,
+      "changePercent": -50
+    }
+  },
+  "startupAndMemory": {
+    "baselineHistorical": {
+      "elapsedMs": 903.8,
+      "exitCode": 0
+    },
+    "round1ReloadRunsMs": [
+      864.6,
+      883.1,
+      901.5
+    ],
+    "round1ReloadAverageMs": 883.1,
+    "baselinePluginRss": {
+      "count": 5,
+      "rssTotalKb": 722192,
+      "rssKb": [
+        98800,
+        200016,
+        143616,
+        120480,
+        159280
+      ]
+    },
+    "round1PluginRss": {
+      "count": 5,
+      "rssTotalKb": 722160,
+      "rssKb": [
+        99712,
+        199120,
+        148416,
+        120640,
+        154272
+      ],
+      "samplingNote": "three reload samples ranged 721936–722160 KB, final sample recorded here"
+    },
+    "interpretation": "No meaningful RSS reduction was measured in this host-level sample. The code changes target duplicate I/O and render work, not the Paseo host process footprint."
+  },
+  "historicalProductionSample": {
+    "durationMs": 3127,
+    "codexTargets": 16,
+    "paseoTargets": 1,
+    "succeeded": 18,
+    "reclaimedBytes": 40557357
+  },
+  "validation": "benchmarks/round1-validation.json"
+}

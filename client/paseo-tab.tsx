@@ -107,8 +107,9 @@ export function PaseoTab({
   const groupedTrees = useMemo(() => {
     let remainingVisible = visibleCount;
     return inventory.paseoRootTrees.flatMap((tree) => {
-      const allTreeAgents = inventory.paseoAgents.filter((agent) => tree.agentIds.includes(agent.id));
-      const treeAgents = agents.filter((agent) => tree.agentIds.includes(agent.id));
+      const treeIds = new Set(tree.agentIds);
+      const allTreeAgents = inventory.paseoAgents.filter((agent) => treeIds.has(agent.id));
+      const treeAgents = agents.filter((agent) => treeIds.has(agent.id));
       if (treeAgents.length === 0) return [];
       const visibleAgents = treeAgents.slice(0, Math.max(0, remainingVisible));
       remainingVisible -= visibleAgents.length;

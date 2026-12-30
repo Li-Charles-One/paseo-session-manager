@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -51,6 +51,7 @@ export function CliTab({ theme, layout, inventory, hostId, selectionResetToken =
   const [provider, setProvider] = useState<CliProviderId | "all">(initialProvider ?? "all");
   const [kind, setKind] = useState<CliKindFilter>(initialKind);
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
   const [selected, setSelected] = useState<string[]>([]);
   const [page, setPage] = useState(1);
   const action = useRpc(cliSessionActionRpc);
@@ -60,8 +61,9 @@ export function CliTab({ theme, layout, inventory, hostId, selectionResetToken =
     setProvider(initialProvider ?? "all");
     setKind(initialKind);
   }, [initialProvider, initialKind, navigationToken]);
-  useEffect(() => { setPage(1); }, [provider, kind, search]);
+  useEffect(() => { setPage(1); }, [provider, kind, deferredSearch]);
 
+  const searchNeedle = deferredSearch.trim().toLowerCase();
   const sessions = useMemo(() => inventory.cliSessions.filter((session) => {
     const matchesProvider = provider === "all" || session.provider === provider;
     const matchesKind = kind === "all"
@@ -73,8 +75,8 @@ export function CliTab({ theme, layout, inventory, hostId, selectionResetToken =
               : session.category === "standalone_cli" || session.category === "auto_review");
     const project = projectLabel(session);
     const haystack = `${session.title ?? ""} ${session.id} ${session.cwd ?? ""} ${session.sourceClient ?? ""} ${project}`.toLowerCase();
-    return matchesProvider && matchesKind && haystack.includes(search.toLowerCase());
-  }), [inventory.cliSessions, provider, kind, search]);
+    return matchesProvider && matchesKind && haystack.includes(searchNeedle);
+  }), [inventory.cliSessions, provider, kind, searchNeedle]);
   const actionMutation = useMutation({
     mutationFn: ({ session, actionName }: { session: CliSession; actionName: "delete" | "archive" | "unarchive" | "compact" }) => action({ provider: session.provider, sessionId: session.id, action: actionName }),
     onSuccess: (result) => {
