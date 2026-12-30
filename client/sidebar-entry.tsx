@@ -7,6 +7,7 @@ import {
   sessionManagerSettings,
 } from "../shared/session-contracts";
 import { formatBytes, ToneBadge } from "./design";
+import { useSessionTranslator } from "./messages";
 
 export function SessionSidebarEntry({
   currentScreen,
@@ -14,6 +15,7 @@ export function SessionSidebarEntry({
   theme,
   host,
 }: PluginSidebarItemProps) {
+  const { t } = useSessionTranslator();
   const scan = useRpc(scanSessionsRpc);
   const settings = useSettings(sessionManagerSettings);
   const inventory = useQuery({
@@ -30,13 +32,13 @@ export function SessionSidebarEntry({
       <ToneBadge theme={theme} tone="warning">
         {summary.totalReclaimableCount > 99
           ? formatBytes(summary.totalReclaimableBytes)
-          : `${summary.totalReclaimableCount} 项 · ${formatBytes(summary.totalReclaimableBytes)}`}
+          : t("countAndBytes", { count: summary.totalReclaimableCount, bytes: formatBytes(summary.totalReclaimableBytes) })}
       </ToneBadge>
     ) : undefined;
   return (
     <SidebarRow
       icon="Trash2"
-      label="会话清理"
+      label={t("cleanup")}
       active={currentScreen?.screenId === "sessions"}
       onPress={() => openScreen({ screenId: "sessions" })}
       trailing={badge}

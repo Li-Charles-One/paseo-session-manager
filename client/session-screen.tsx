@@ -9,7 +9,6 @@ import {
 import { ActionButton, SurfacePanel, SegmentedTabs, ToneBadge, styles, withAlpha } from "./design";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  formatRelativeTimeZh,
   scanSessionsRpc,
   sessionManagerSettings,
   type CleanupRequest,
@@ -19,8 +18,10 @@ import { CleanupModal } from "./cleanup-modal";
 import { OverviewTab } from "./overview-tab";
 import { PaseoTab } from "./paseo-tab";
 import { CliTab, type CliKindFilter } from "./cli-tab";
+import { useSessionTranslator } from "./messages";
 
 export function SessionManagerScreen({ theme, layout, host, navigation }: PluginScreenProps) {
+  const { t } = useSessionTranslator();
   const scan = useRpc(scanSessionsRpc);
   const queryClient = useQueryClient();
   const toast = useToast();
@@ -31,6 +32,15 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
   const [cliNavToken, setCliNavToken] = useState(0);
   const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(null);
   const [selectionResetToken, setSelectionResetToken] = useState(0);
+  const formatRelativeTime = (value: string | number | Date, now = Date.now()): string => {
+    const time = value instanceof Date ? value.getTime() : typeof value === "number" ? value : Date.parse(value);
+    if (!Number.isFinite(time)) return t("timeUnknown");
+    const seconds = Math.max(0, Math.floor((now - time) / 1000));
+    if (seconds < 60) return t("justNow");
+    if (seconds < 3600) return t("minutesAgo", { count: Math.floor(seconds / 60) });
+    if (seconds < 86400) return t("hoursAgo", { count: Math.floor(seconds / 3600) });
+    return t("daysAgo", { count: Math.floor(seconds / 86400) });
+  };
   const inventoryQuery = useQuery({
     queryKey: ["session-manager", "inventory", host.id],
     queryFn: () => scan({ forceRefresh: false }),
@@ -43,7 +53,7 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
       queryKey: ["session-manager", "inventory", host.id],
       queryFn: () => scan({ forceRefresh: true }),
       staleTime: 0,
-    }).catch((err) => toast.error(err instanceof Error ? err.message : "刷新失败，请稍后重试"));
+    }).catch((err) => toast.error(err instanceof Error ? err.message : t("operationFailed")));
   };
   const inventory = inventoryQuery.data;
   if (!inventory) {
@@ -53,8 +63,8 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
     return (
       <View style={[styles.page, { backgroundColor: theme.colors.surface0 }]}>
         <SurfacePanel theme={theme} padding={16}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 }}>扫描没有完成，可以稍后重试。原有数据不会被改动。</Text>
-          <ActionButton theme={theme} label={inventoryQuery.isFetching ? "正在重新扫描…" : "重新扫描"} variant="tinted" disabled={inventoryQuery.isFetching} onPress={refresh} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14 }}>{t("scanFailed")}</Text>
+          <ActionButton theme={theme} label={inventoryQuery.isFetching ? t("rescanning") : t("rescan")} variant="tinted" disabled={inventoryQuery.isFetching} onPress={refresh} />
         </SurfacePanel>
       </View>
     );
@@ -83,13 +93,13 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
         <View style={{ alignSelf: "center", maxWidth: 960, paddingHorizontal: layout.compact ? 14 : 24, paddingTop: layout.compact ? 16 : 24, width: "100%" }}>
           <View style={[styles.rowBetween, layout.compact ? { alignItems: "flex-start" } : null]}>
             <View style={styles.flex}>
-              <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.["2xl"] ?? 22, fontWeight: "700", letterSpacing: -0.4 }}>会话清理</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.["2xl"] ?? 22, fontWeight: "700", letterSpacing: -0.4 }}>{t("cleanup")}</Text>
               <View style={[styles.row, { flexWrap: "wrap", marginTop: 6 }]}>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{formatRelativeTimeZh(inventory.generatedAt)}</Text>
-                <ToneBadge theme={theme} tone="success" icon="Lock">活跃 CLI 已保护 · {activeCliCount} 条</ToneBadge>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{formatRelativeTime(inventory.generatedAt)}</Text>
+                <ToneBadge theme={theme} tone="success" icon="Lock">{t("activeProtected", { count: activeCliCount })}</ToneBadge>
               </View>
             </View>
-            <ActionButton theme={theme} label={inventoryQuery.isFetching ? "刷新中…" : "刷新"} icon="RefreshCw" variant="ghost" disabled={inventoryQuery.isFetching} onPress={refresh} />
+            <ActionButton theme={theme} label={inventoryQuery.isFetching ? t("refreshing") : t("refresh")} icon="RefreshCw" variant="ghost" disabled={inventoryQuery.isFetching} onPress={refresh} />
           </View>
           <View style={{ marginTop: 16 }}>
             <SegmentedTabs
@@ -106,9 +116,9 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
                 setTab(nextTab);
               }}
               items={[
-                { id: "cli", label: "全部 CLI 会话", count: inventory.cliSessions.length },
-                { id: "overview", label: "概览" },
-                { id: "paseo", label: "Paseo 关联", count: inventory.paseoAgents.length },
+                { id: "cli", label: t("allCliSessions"), count: inventory.cliSessions.length },
+                { id: "overview", label: t("overview") },
+                { id: "paseo", label: t("paseoLinked"), count: inventory.paseoAgents.length },
               ]}
             />
           </View>

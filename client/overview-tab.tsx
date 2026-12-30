@@ -21,6 +21,7 @@ import {
 import type { DesignTheme } from "./design";
 import { oneClickCleanupPreset } from "./ui-logic";
 import type { CliKindFilter } from "./cli-tab";
+import { useSessionTranslator } from "./messages";
 
 interface OverviewTabProps extends Pick<PluginHostProps, "theme" | "layout"> {
   inventory: SessionInventorySnapshot;
@@ -37,6 +38,7 @@ export function OverviewTab({
   onCleanupRequest,
   onOpenCli,
 }: OverviewTabProps) {
+  const { t } = useSessionTranslator();
   const summary = inventory.summary;
   const cleanableArchivedCount = summary.cleanableArchivedCount ?? inventory.paseoAgents.filter((agent) => Boolean(agent.archivedAt) && !agent.protected).length;
   const heroCount = includeJunkInOneClick ? summary.totalReclaimableCount : cleanableArchivedCount;
@@ -55,19 +57,19 @@ export function OverviewTab({
         <View style={[layout.compact ? { gap: 16 } : styles.rowBetween, layout.compact ? null : { alignItems: "flex-start" }]}>
           <View style={styles.flex}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600", letterSpacing: 0.2 }}>
-              {includeJunkInOneClick ? "可释放空间" : "可释放归档空间"}
+              {includeJunkInOneClick ? t("releaseSpace") : t("releaseArchivedSpace")}
             </Text>
             <Text style={[TABULAR_NUMS, { color: theme.colors.foreground, fontSize: theme.fontSize?.["3xl"] ?? 32, fontWeight: "700", letterSpacing: -0.8, marginTop: 4 }]}>
               {formatBytes(heroBytes)}
             </Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 6 }}>
-              已归档 {summary.archivedPaseoCount} 条 · 可清理归档 {cleanableArchivedCount} 条 · 无用残留 {summary.cliJunkCount} 条 · 未归档已锁定 {summary.activePaseoCount} 条
+              {t("summary", { archived: summary.archivedPaseoCount, cleanable: cleanableArchivedCount, junk: summary.cliJunkCount, active: summary.activePaseoCount })}
             </Text>
           </View>
           {heroCount > 0 ? (
             <ActionButton
               theme={theme}
-              label={`一键清理（${heroCount} 条）`}
+              label={t("oneClick", { count: heroCount })}
               icon="Trash2"
               variant="primary"
               onPress={() => onCleanupRequest({ preset: oneClickCleanupPreset(includeJunkInOneClick), includeNativeSubagents: true, cascadeDeleteCli: true })}
@@ -78,7 +80,7 @@ export function OverviewTab({
               tone={includeJunkInOneClick || summary.cliJunkCount === 0 ? "success" : "neutral"}
               icon="CheckCircle2"
             >
-              {includeJunkInOneClick || summary.cliJunkCount === 0 ? "空间整洁" : "归档已清空"}
+              {includeJunkInOneClick || summary.cliJunkCount === 0 ? t("spaceClean") : t("archiveEmpty")}
             </ToneBadge>
           )}
         </View>
@@ -86,24 +88,24 @@ export function OverviewTab({
           <StorageBreakdownBar
             theme={theme}
             segments={[
-              { label: "已归档历史", bytes: summary.cleanableArchivedBytes, tone: "warning" },
-              { label: "无用残留", bytes: summary.cliJunkBytes, tone: "accent" },
-              { label: "独立会话", bytes: summary.standaloneCliBytes, tone: "success" },
+              { label: t("archivedHistory"), bytes: summary.cleanableArchivedBytes, tone: "warning" },
+              { label: t("junkLeftovers"), bytes: summary.cliJunkBytes, tone: "accent" },
+              { label: t("standaloneSessions"), bytes: summary.standaloneCliBytes, tone: "success" },
             ]}
           />
         </View>
       </SurfacePanel>
 
       <View>
-        <SectionEyebrow theme={theme} title="按类型清理" />
+        <SectionEyebrow theme={theme} title={t("byType")} />
         <SurfacePanel theme={theme}>
           <CleanupRow
             theme={theme}
-            title="已归档历史"
-            subtitle="Paseo 已归档及对应底层文件"
+            title={t("archivedHistory")}
+            subtitle={t("archivedSubtitle")}
             count={cleanableArchivedCount}
             bytes={summary.cleanableArchivedBytes}
-            actionLabel={cleanableArchivedCount > 0 ? "清理" : "已清空"}
+            actionLabel={cleanableArchivedCount > 0 ? t("cleanable") : t("archiveEmpty")}
             disabled={cleanableArchivedCount === 0}
             onPress={() => onCleanupRequest({ preset: "archived_paseo", includeNativeSubagents: true, cascadeDeleteCli: true })}
             compact={layout.compact}
@@ -111,11 +113,11 @@ export function OverviewTab({
           <HairlineDivider theme={theme} />
           <CleanupRow
             theme={theme}
-            title="底层无用残留"
-            subtitle="空会话壳、命名助手与无索引磁盘目录"
+            title={t("junkLeftovers")}
+            subtitle={t("junkSubtitle")}
             count={summary.cliJunkCount}
             bytes={summary.cliJunkBytes}
-            actionLabel={summary.cliJunkCount > 0 ? "清理" : "已清空"}
+            actionLabel={summary.cliJunkCount > 0 ? t("cleanable") : t("archiveEmpty")}
             disabled={summary.cliJunkCount === 0}
             onPress={() => onCleanupRequest({ preset: "cli_junk", includeNativeSubagents: true, cascadeDeleteCli: true })}
             compact={layout.compact}
@@ -125,11 +127,11 @@ export function OverviewTab({
               <HairlineDivider theme={theme} />
               <CleanupRow
                 theme={theme}
-                title="Paseo 已删残留"
-                subtitle="Paseo 已删除但底层 CLI 仍在（需单独确认）"
+                title={t("paseoOrphan")}
+                subtitle={t("paseoOrphanSubtitle")}
                 count={summary.paseoOrphanCount}
                 bytes={summary.paseoOrphanBytes}
-                actionLabel="清理"
+                actionLabel={t("cleanable")}
                 disabled={orphanTargets.length === 0}
                 onPress={() => onCleanupRequest({ preset: "custom", includeNativeSubagents: false, cascadeDeleteCli: true, cliTargets: orphanTargets })}
                 compact={layout.compact}
@@ -141,11 +143,11 @@ export function OverviewTab({
               <HairlineDivider theme={theme} />
               <CleanupRow
                 theme={theme}
-                title="Paseo 悬空记录"
-                subtitle="底层 CLI 已不存在，只清理 Paseo 数据库记录"
+                title={t("missingRecord")}
+                subtitle={t("missingRecordSubtitle")}
                 count={missingCliAgentIds.length}
                 bytes={0}
-                actionLabel="清理"
+                actionLabel={t("cleanable")}
                 disabled={false}
                 onPress={() => onCleanupRequest({ preset: "custom", includeNativeSubagents: false, cascadeDeleteCli: false, paseoAgentIds: missingCliAgentIds })}
                 compact={layout.compact}
@@ -157,12 +159,12 @@ export function OverviewTab({
               <HairlineDivider theme={theme} />
               <View style={{ alignItems: layout.compact ? "stretch" : "center", flexDirection: layout.compact ? "column" : "row", gap: 12, padding: 16 }}>
                 <View style={styles.flex}>
-                  <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>其他客户端会话</Text>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 3 }}>桌面端 / IDE / 独立 CLI · 自动避开</Text>
+                  <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>{t("otherClients")}</Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 3 }}>{t("otherClientsHint")}</Text>
                 </View>
                 <View style={layout.compact ? styles.rowBetween : styles.row}>
-                  <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{summary.standaloneCliCount} 条 · {formatBytes(summary.standaloneCliBytes)}</Text>
-                  <ActionButton theme={theme} label="查看" trailingIcon="ChevronRight" variant="ghost" size="sm" onPress={() => onOpenCli(undefined, "standalone")} />
+                  <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{t("countAndBytes", { count: summary.standaloneCliCount, bytes: formatBytes(summary.standaloneCliBytes) })}</Text>
+                  <ActionButton theme={theme} label={t("view")} trailingIcon="ChevronRight" variant="ghost" size="sm" onPress={() => onOpenCli(undefined, "standalone")} />
                 </View>
               </View>
             </>
@@ -171,10 +173,10 @@ export function OverviewTab({
       </View>
 
       <View>
-        <SectionEyebrow theme={theme} title="各 CLI 空间占用" />
+        <SectionEyebrow theme={theme} title={t("cliStorage")} />
         <SurfacePanel theme={theme}>
           {inventory.providers.length === 0 ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, padding: 16 }}>还没有扫描到 CLI 会话</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, padding: 16 }}>{t("noCliSessions")}</Text>
           ) : inventory.providers.map((provider, index) => {
             const share = providerBytes === 0 ? 0 : (provider.totalBytes / providerBytes) * 100;
             return (
@@ -186,7 +188,7 @@ export function OverviewTab({
                       <ProviderIcon provider={provider.provider} size={20} color={theme.colors.foreground} />
                       <View style={styles.flex}>
                         <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>{cliProviderLabel(provider.provider)}</Text>
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 2 }}>{provider.installed ? `${provider.activeCount} 运行中 · ${provider.cleanableCount} 可清理` : "未安装"}</Text>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 2 }}>{provider.installed ? t("activeCleanable", { active: provider.activeCount, cleanable: provider.cleanableCount }) : t("notInstalled")}</Text>
                       </View>
                     </View>
                     <View style={styles.row}>
@@ -204,7 +206,7 @@ export function OverviewTab({
 
       {inventory.runningProcesses.length > 0 ? (
         <View>
-          <SectionEyebrow theme={theme} title="运行中进程 · 已自动锁定" />
+          <SectionEyebrow theme={theme} title={t("runningLocked")} />
           <SurfacePanel theme={theme}>
             {inventory.runningProcesses.map((process, index) => (
               <View key={process.pid}>
@@ -256,6 +258,7 @@ function CleanupRow({
   onPress(): void;
   compact?: boolean;
 }) {
+  const { t } = useSessionTranslator();
   return (
     <View style={{ alignItems: compact ? "stretch" : "center", flexDirection: compact ? "column" : "row", gap: 12, padding: 16 }}>
       <View style={styles.flex}>
@@ -263,7 +266,7 @@ function CleanupRow({
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 3 }}>{subtitle}</Text>
       </View>
       <View style={compact ? styles.rowBetween : styles.row}>
-        <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{count} 条 · {formatBytes(bytes)}</Text>
+        <Text style={[TABULAR_NUMS, { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }]}>{t("countAndBytes", { count, bytes: formatBytes(bytes) })}</Text>
         <ActionButton theme={theme} label={actionLabel} variant="tinted" tone="accent" size="sm" disabled={disabled} onPress={onPress} />
       </View>
     </View>

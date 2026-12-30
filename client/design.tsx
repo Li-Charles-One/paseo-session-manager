@@ -3,13 +3,9 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import {
-  cliCategoryLabelZh,
   formatBytes,
-  protectionReasonLabelZh,
-  type CliSessionCategory,
-  type ProtectionReason,
 } from "../shared/session-contracts";
-import { normalizeStorageSegments, uniqueProtectionLabels, withAlpha } from "./ui-logic";
+import { normalizeStorageSegments, withAlpha } from "./ui-logic";
 export { withAlpha } from "./ui-logic";
 
 export type DesignTheme = PluginTheme;
@@ -27,20 +23,6 @@ export function semanticColor(
   if (tone === "danger") return theme.colors.statusDanger;
   if (tone === "accent") return theme.colors.accent;
   return theme.colors.foregroundMuted;
-}
-
-export function plainCategoryLabel(category: CliSessionCategory): string {
-  const labels: Record<string, string> = {
-    empty_shell: "空会话壳",
-    title_helper: "自动命名助手",
-    ghost_record: "无文件残余",
-    standalone_cli: "独立命令行",
-    auto_review: "自动审核",
-    native_subagent: "原生子会话",
-    paseo_orphan: "Paseo 已删残留",
-    orphan_files: "无索引磁盘残留",
-  };
-  return labels[category] ?? cliCategoryLabelZh(category);
 }
 
 export function SectionEyebrow({
@@ -260,7 +242,7 @@ export function ToneBadge({
   );
 }
 
-export function ProtectedBadge({ theme, reason = "使用中 · 已保护" }: { theme: DesignTheme; reason?: string }) {
+export function ProtectedBadge({ theme, reason = "Protected" }: { theme: DesignTheme; reason?: string }) {
   return <ToneBadge theme={theme} tone="success" icon="Lock">{reason}</ToneBadge>;
 }
 
@@ -332,13 +314,6 @@ export function shortPath(value?: string): string {
   return `…${value.slice(-35)}`;
 }
 
-export function protectionSummary(reasons: string[]): string {
-  const unique = uniqueProtectionLabels(reasons);
-  return unique.length > 0 ? unique.join("、") : "安全保护";
-}
-export function protectionReasonSummary(reasons: ProtectionReason[]): string {
-  return protectionSummary(uniqueProtectionLabels(reasons.map(protectionReasonLabelZh)));
-}
 export { formatBytes };
 
 export const styles = StyleSheet.create({

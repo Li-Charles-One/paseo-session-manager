@@ -2,28 +2,29 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { SessionManagerScreen } from "./client/session-screen";
 import { SessionSidebarEntry } from "./client/sidebar-entry";
 import { SessionManagerSettingsScreen } from "./client/settings-screen";
+import { messages } from "./client/messages";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
     client.addScreen({
       id: "sessions",
-      title: "全量 CLI 会话管理",
+      title: messages.message("title"),
       Component: SessionManagerScreen,
     }),
     client.addSidebarHeaderItem({
       id: "sessions",
-      title: "全量 CLI 会话",
+      title: messages.message("sidebarTitle"),
       Component: SessionSidebarEntry,
     }),
     client.addSettingsScreen({
       id: "session-manager-settings",
-      title: "全量 CLI 会话管理",
+      title: messages.message("settingsTitle"),
       icon: "Trash2",
       Component: SessionManagerSettingsScreen,
     }),
     client.addCommandCenterItem({
       id: "open-session-manager",
-      title: "全量 CLI 会话管理",
+      title: messages.message("title"),
       icon: "Trash2",
       context: "global",
       keywords: ["session", "cli", "clean", "archive", "会话", "CLI", "清理", "归档"],
@@ -31,7 +32,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addSlashCommand({
       name: "sessions",
-      description: "打开全量 CLI 会话管理",
+      description: messages.message("commandDescription"),
       argumentHint: "",
       context: "workspace",
       onSubmit: ({ openScreen }) => openScreen({ screenId: "sessions" }),

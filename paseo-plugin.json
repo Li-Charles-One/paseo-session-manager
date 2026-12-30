@@ -1,8 +1,16 @@
 {
   "id": "paseo-session-manager",
-  "name": "全量 CLI 会话管理",
-  "description": "统一发现和管理本机各类 CLI 会话，按 provider 原生能力安全清理。",
-  "media": [],
+  "name": "CLI Session Manager",
+  "description": "Inspect and safely clean local Paseo and supported CLI sessions.",
+  "media": [
+    "assets/session-manager-en.png"
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "全量 CLI 会话管理",
+      "description": "查看并安全清理本机 Paseo 与受支持 CLI 的会话。"
+    }
+  },
   "requirements": {
     "paseo": ">=0.22.4"
   }

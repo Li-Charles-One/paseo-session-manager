@@ -1,7 +1,7 @@
 {
   "capturedAt": "2026-12-30T07:12:21.412Z",
   "plugin": "paseo-session-manager",
-  "source": "/Users/huajin/Documents/Genius_Sync_Projects/paseo-session-manager",
+  "source": "<local-plugin-worktree>",
   "note": "Baseline before the extreme refactor. Mock command latency is fixed at 50 ms and touches no real session.",
   "forceRefreshScans": [
     {

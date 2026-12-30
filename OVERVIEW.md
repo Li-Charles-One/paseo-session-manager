@@ -1,7 +1,21 @@
-# 全量 CLI 会话管理
+# CLI Session Manager
 
-全量 CLI 会话管理用于发现和管理本机各类 AI CLI 的原生会话。Paseo 关联只作为可选的关系信息，会话即使没有 Paseo Agent 也会出现在清单中。
+CLI Session Manager gives Paseo one view of local sessions from Paseo and supported CLI providers. It can inspect archived and active records, show the relationship between a Paseo session and its underlying CLI record, and request provider-native cleanup for selected records.
 
-主列表只保留 provider、可操作状态和一个搜索框。搜索会覆盖标题、项目、工作目录和 ID，Paseo 关系、父子树和保护原因收进会话详情。运行中、当前调用会话以及有活跃子会话的项目会自动上锁。清理前会展示预计释放空间、待删项目和受保护项目。
+## Supported environment
 
-删除、归档、恢复和压缩通过各 provider 的原生能力执行，操作完成后会重新扫描验证结果。设置页提供三个选项，分别控制是否同步清理底层 CLI 文件、是否在侧边栏显示可清理提示，以及全量清理是否包含空会话壳、自动命名助手和无文件残余。
+- Paseo `>=0.22.4`
+- Local providers currently supported by this plugin are Antigravity, Codex, OpenCode, and Claude
+- The plugin follows Paseo's active application language and provides English and Simplified Chinese resources
+
+## Behavior
+
+The plugin reads local Paseo session data and provider session databases or files. It checks local process state to protect running sessions. Delete, archive, restore, and compaction actions use the provider's native command or storage format. Before cleanup, the plugin shows the records selected for deletion and the records protected by the safety rules.
+
+Running sessions, current sessions, unarchived sessions, and sessions with active children are protected from cleanup. The settings screen controls whether cleanup also removes related CLI records and whether disk leftovers are included in the one-click cleanup view.
+
+## Data and permissions
+
+The plugin operates on the local files and processes used by Paseo and the supported CLI providers. It does not send session content to a remote service, request credentials, or install software. Provider-native delete operations can be irreversible for the selected local records.
+
+The available providers and their local storage layouts can vary by provider version. A provider that is not installed or whose storage layout is unavailable is shown as unavailable. The plugin only acts on records selected through the cleanup confirmation flow.
