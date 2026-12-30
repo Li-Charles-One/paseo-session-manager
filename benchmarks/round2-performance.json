@@ -1,0 +1,44 @@
+{
+  "capturedAt": "2026-12-30T15:24:00+0800",
+  "baselineCommit": "298784c",
+  "round1Commit": "7533781",
+  "round": "round2",
+  "change": {
+    "file": "server/paseo-scanner.ts",
+    "detail": "walkJson now uses the existing mapWithConcurrency helper with a limit of 32 instead of unbounded Promise.all per directory",
+    "purpose": "bound file-system task fan-out and reduce resource pressure for large agent directories"
+  },
+  "pressureTest": {
+    "command": "node --import ./test/ts-loader.mjs --test --test-name-pattern=Scanner handles 600 Paseo files test/stress-and-invariants.test.ts",
+    "baseline": {
+      "testDurationMs": 431.5,
+      "processElapsedMs": 731.6,
+      "passed": true,
+      "paseo": 600,
+      "cli": 900
+    },
+    "round2": {
+      "testDurationMs": 416.3,
+      "processElapsedMs": 722.7,
+      "passed": true,
+      "paseo": 600,
+      "cli": 900
+    },
+    "caveat": "One run is insufficient to claim a stable speed gain. The change is retained for bounded resource usage, not a claimed percentage improvement."
+  },
+  "heapProbe": {
+    "fixture": "600 Paseo JSON files, isolated temporary home, --expose-gc, 1 ms heap sampler",
+    "baseline": {
+      "elapsedMs": 22.9,
+      "heapPeakKb": 14904,
+      "heapAfterKb": 15027
+    },
+    "round2": {
+      "elapsedMs": 22.9,
+      "heapPeakKb": 14750,
+      "heapAfterKb": 15132
+    },
+    "caveat": "The observed peak difference is small and treated as noise-level evidence. No 70% memory reduction is claimed."
+  },
+  "ui": "unchanged from round1 capture in benchmarks/round1-ui.md"
+}

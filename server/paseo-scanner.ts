@@ -115,15 +115,13 @@ async function walkJson(dir: string, output: string[] = []): Promise<string[]> {
     return output;
   }
 
-  const nested = await Promise.all(
-    entries.map(async (entry) => {
-      const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        return walkJson(file);
-      }
-      return entry.isFile() && entry.name.endsWith(".json") ? [file] : [];
-    }),
-  );
+  const nested = await mapWithConcurrency(entries, 32, async (entry) => {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      return walkJson(file);
+    }
+    return entry.isFile() && entry.name.endsWith(".json") ? [file] : [];
+  });
   for (const files of nested) {
     output.push(...files);
   }
