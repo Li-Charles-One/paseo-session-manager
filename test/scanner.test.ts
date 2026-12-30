@@ -568,6 +568,12 @@ test("scans real INTEGER fixtures, protects six classes and de-duplicates reclai
   const empty = snapshot.cliSessions.find((session) => session.id === "agy-empty");
   const title = snapshot.cliSessions.find((session) => session.id === "agy-title");
   const native = snapshot.cliSessions.find((session) => session.id === "agy-native");
+  assert.equal(archived?.providerState, "archived");
+  assert.equal(archived?.capabilities?.archive, true);
+  assert.equal(archived?.storageState?.indexPresent, true);
+  assert.equal(archived?.integrity?.indexPayloadMatch, true);
+  assert.equal(snapshot.cliSessions.find((session) => session.id === "codex-active")?.providerState, "idle");
+  assert.equal(snapshot.projects.some((project) => project.cwd === "/work"), true);
   assert.equal(archived?.createdAt, "2023-11-14T22:13:20.000Z");
   assert.equal(snapshot.cliSessions.find((session) => session.id === "open-archived")?.createdAt, "2023-11-14T22:13:20.000Z");
   assert.equal(snapshot.cliSessions.find((session) => session.id === "open-child")?.category, "native_subagent");
@@ -843,6 +849,168 @@ test("does not warn when Claude projects directory is absent", async () => {
   assert.equal(snapshot.warnings.some((warning) => warning.includes("Claude")), false);
 });
 
+test("reads migrated Paseo agents and workspaces from SQLite", async () => {
+  const paths = fixture();
+  const activeId = "11111111-1111-4111-8111-111111111111";
+  const archivedId = "22222222-2222-4222-8222-222222222222";
+  const activeAgentId = "paseo-active";
+  const archivedAgentId = "paseo-archived";
+  const database = createDatabase(
+    path.join(paths.paseoHome, "paseo.db"),
+    `
+      CREATE TABLE agents (
+        id TEXT PRIMARY KEY, provider TEXT, cwd TEXT, workspace_id TEXT,
+        title TEXT, last_status TEXT, created_at TEXT, updated_at TEXT,
+        last_activity_at TEXT, archived_at TEXT, record_json TEXT
+      );
+      CREATE TABLE agent_provider_sessions (
+        agent_id TEXT, provider TEXT, session_id TEXT,
+        is_current INTEGER, is_session_id INTEGER
+      );
+      CREATE TABLE workspaces (workspace_id TEXT, project_id TEXT, record_json TEXT);
+    `,
+  );
+  database.prepare("INSERT INTO workspaces VALUES (?, ?, ?)").run(
+    "workspace-1",
+    "project-1",
+    JSON.stringify({
+      workspaceId: "workspace-1",
+      projectId: "project-1",
+      cwd: "/work/project",
+      displayName: "project-workspace",
+      branch: "main",
+    }),
+  );
+  database.prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+    activeAgentId,
+    "codex",
+    "/work/project",
+    "workspace-1",
+    "Active agent",
+    "running",
+    "2026-01-01T00:00:00.000Z",
+    "2026-01-01T00:01:00.000Z",
+    "2026-01-01T00:01:00.000Z",
+    null,
+    JSON.stringify({
+      id: activeAgentId,
+      provider: "codex",
+      runtimeInfo: { sessionId: activeId },
+      workspaceId: "workspace-1",
+    }),
+  );
+  database.prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+    archivedAgentId,
+    "codex",
+    "/work/project",
+    "workspace-1",
+    "Archived agent",
+    "closed",
+    "2026-01-01T00:00:00.000Z",
+    "2026-01-01T00:01:00.000Z",
+    "2026-01-01T00:01:00.000Z",
+    "2026-01-01T00:02:00.000Z",
+    JSON.stringify({ id: archivedAgentId, provider: "codex", workspaceId: "workspace-1" }),
+  );
+  database.prepare("INSERT INTO agent_provider_sessions VALUES (?, ?, ?, ?, ?)").run(
+    archivedAgentId,
+    "codex",
+    archivedId,
+    1,
+    1,
+  );
+  database.close();
+
+  const codex = createDatabase(
+    path.join(paths.codexHome, "state_5.sqlite"),
+    "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, archived INTEGER, title TEXT, cwd TEXT);",
+  );
+  codex.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+    activeId,
+    null,
+    "2026-01-01T00:00:00.000Z",
+    "2026-01-01T00:01:00.000Z",
+    null,
+    0,
+    "Active CLI",
+    "/work/project",
+  );
+  codex.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+    archivedId,
+    null,
+    "2026-01-01T00:00:00.000Z",
+    "2026-01-01T00:01:00.000Z",
+    null,
+    0,
+    "Archived CLI",
+    "/work/project",
+  );
+  codex.close();
+
+  const snapshot = await scanSessions({
+    paths,
+    forceRefresh: true,
+    callerEnv: {},
+    listProcesses: () => "",
+  });
+  assert.equal(snapshot.paseoAgents.length, 2);
+  assert.equal(snapshot.summary.activePaseoCount, 1);
+  assert.equal(snapshot.summary.archivedPaseoCount, 1);
+  assert.equal(snapshot.paseoRootTrees.length, 2);
+  const active = snapshot.paseoAgents.find((agent) => agent.id === activeAgentId);
+  assert.equal(active?.cliSessionId, activeId);
+  assert.equal(active?.workspaceName, "project-workspace");
+  assert.equal(active?.projectId, "project-1");
+  assert.equal(active?.projectName, "project-workspace");
+  assert.equal(active?.protected, true);
+  assert.equal(active?.bytes, 0);
+  assert.equal(snapshot.cliSessions.find((session) => session.id === activeId)?.paseoAgentId, activeAgentId);
+});
+
+test("marks Paseo agents whose referenced CLI record is missing", async () => {
+  const paths = fixture();
+  writeAgent(paths, "missing-cli-agent", {
+    provider: "codex",
+    archivedAt: "2024-01-01T00:00:00.000Z",
+    persistence: { sessionId: "missing-cli-session" },
+  });
+  const codex = createDatabase(
+    path.join(paths.codexHome, "state_5.sqlite"),
+    "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, archived INTEGER, title TEXT, cwd TEXT);",
+  );
+  codex.close();
+
+  const snapshot = await scanSessions({
+    paths,
+    forceRefresh: true,
+    callerEnv: {},
+    listProcesses: () => "",
+  });
+  const agent = snapshot.paseoAgents.find((item) => item.id === "missing-cli-agent");
+  assert.equal(agent?.cliSessionMissing, true);
+  assert.equal(snapshot.summary.paseoMissingCliCount, 1);
+  assert.ok(snapshot.warnings.some((warning) => warning.includes("底层 CLI 记录已不存在")));
+});
+
+test("does not classify a missing CLI when that provider is unavailable", async () => {
+  const paths = fixture();
+  writeAgent(paths, "uninstalled-cli-agent", {
+    provider: "codex",
+    archivedAt: "2024-01-01T00:00:00.000Z",
+    persistence: { sessionId: "unavailable-cli-session" },
+  });
+
+  const snapshot = await scanSessions({
+    paths,
+    forceRefresh: true,
+    callerEnv: {},
+    listProcesses: () => "",
+  });
+  const agent = snapshot.paseoAgents.find((item) => item.id === "uninstalled-cli-agent");
+  assert.equal(agent?.cliSessionMissing, undefined);
+  assert.equal(snapshot.summary.paseoMissingCliCount, 0);
+});
+
 test("Paseo 聚合只统计有效文本并按订阅者优先", async () => {
   const paths = fixture();
   writeAgent(paths, "archived-codex", { provider: "codex", archivedAt: "2024-01-01T00:00:00.000Z" });
@@ -1057,6 +1225,70 @@ test("Codex active turn metadata survives seconds and milliseconds timestamps", 
   const sessions = await codexAdapter.scan({ paths, warnings: [] });
   assert.equal(sessions.find((session) => session.id === first)?.metadata?.activeTurn, true);
   assert.equal(sessions.find((session) => session.id === second)?.metadata?.activeTurn, true);
+});
+
+test("Codex deletion runs same-depth sessions with bounded concurrency", async () => {
+  const parentId = "11111111-1111-4111-8111-111111111111";
+  const childA = "22222222-2222-4222-8222-222222222222";
+  const childB = "33333333-3333-4333-8333-333333333333";
+  let active = 0;
+  let peak = 0;
+  const events: string[] = [];
+  const result = await codexAdapter.deleteSessions?.([parentId, childA, childB], {
+    runner: async (_command, args) => {
+      const id = args[2] ?? "";
+      active += 1;
+      peak = Math.max(peak, active);
+      events.push(`start:${id}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      events.push(`end:${id}`);
+      active -= 1;
+      return { stdout: "", stderr: "" };
+    },
+    sessions: [
+      { id: parentId, provider: "codex", category: "paseo_archived", bytes: 1, installed: true, protected: false, protectionReasons: [] },
+      { id: childA, provider: "codex", category: "native_subagent", parentCliSessionId: parentId, bytes: 1, installed: true, protected: false, protectionReasons: [] },
+      { id: childB, provider: "codex", category: "native_subagent", parentCliSessionId: parentId, bytes: 1, installed: true, protected: false, protectionReasons: [] },
+    ],
+  });
+
+  assert.equal(peak, 2);
+  assert.deepEqual(result?.failedIds ?? [], []);
+  assert.deepEqual(result?.succeededIds ?? [], [childA, childB, parentId]);
+  assert.ok(events.indexOf(`end:${childA}`) < events.indexOf(`start:${parentId}`));
+  assert.ok(events.indexOf(`end:${childB}`) < events.indexOf(`start:${parentId}`));
+});
+
+test("OpenCode deletion runs same-depth sessions with bounded concurrency", async () => {
+  const parentId = "opencode-parent";
+  const childA = "opencode-child-a";
+  const childB = "opencode-child-b";
+  let active = 0;
+  let peak = 0;
+  const events: string[] = [];
+  const result = await opencodeAdapter.deleteSessions?.([parentId, childA, childB], {
+    runner: async (_command, args) => {
+      const id = args[2] ?? "";
+      active += 1;
+      peak = Math.max(peak, active);
+      events.push(`start:${id}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      events.push(`end:${id}`);
+      active -= 1;
+      return { stdout: "", stderr: "" };
+    },
+    sessions: [
+      { id: parentId, provider: "opencode", category: "paseo_archived", bytes: 1, installed: true, protected: false, protectionReasons: [] },
+      { id: childA, provider: "opencode", category: "native_subagent", parentCliSessionId: parentId, bytes: 1, installed: true, protected: false, protectionReasons: [] },
+      { id: childB, provider: "opencode", category: "native_subagent", parentCliSessionId: parentId, bytes: 1, installed: true, protected: false, protectionReasons: [] },
+    ],
+  });
+
+  assert.equal(peak, 2);
+  assert.deepEqual(result?.failedIds ?? [], []);
+  assert.deepEqual(result?.succeededIds ?? [], [childA, childB, parentId]);
+  assert.ok(events.indexOf(`end:${childA}`) < events.indexOf(`start:${parentId}`));
+  assert.ok(events.indexOf(`end:${childB}`) < events.indexOf(`start:${parentId}`));
 });
 
 test("OpenCode aggregates message and part bytes and marks busy sessions", async () => {

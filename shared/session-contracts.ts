@@ -33,9 +33,57 @@ export const ProtectionReasonSchema = z.enum([
 ]);
 export type ProtectionReason = z.infer<typeof ProtectionReasonSchema>;
 
+export const ProviderSessionStateSchema = z.enum([
+  "active",
+  "idle",
+  "archived",
+  "missing",
+  "disk_only",
+  "unknown",
+]);
+export type ProviderSessionState = z.infer<typeof ProviderSessionStateSchema>;
+
+export const SessionStorageStateSchema = z.object({
+  indexPresent: z.boolean(),
+  payloadPresent: z.boolean(),
+  diskOnly: z.boolean().default(false),
+  backupCount: z.number().int().nonnegative().default(0),
+});
+export type SessionStorageState = z.infer<typeof SessionStorageStateSchema>;
+
+export const SessionIntegritySchema = z.object({
+  indexPayloadMatch: z.boolean(),
+  issues: z.array(z.string()).default([]),
+});
+export type SessionIntegrity = z.infer<typeof SessionIntegritySchema>;
+
+export const SessionCapabilitiesSchema = z.object({
+  delete: z.boolean(),
+  archive: z.boolean(),
+  unarchive: z.boolean(),
+  compact: z.boolean(),
+  stop: z.boolean(),
+});
+export type SessionCapabilities = z.infer<typeof SessionCapabilitiesSchema>;
+
+export const SessionProjectSchema = z.object({
+  id: z.string(),
+  name: z.string().optional(),
+  cwd: z.string().optional(),
+  workspaceId: z.string().optional(),
+  workspaceName: z.string().optional(),
+  branch: z.string().optional(),
+  sources: z.array(z.string()).default([]),
+});
+export type SessionProject = z.infer<typeof SessionProjectSchema>;
+
 export const CleanupPresetSchema = z.enum([
   "archived_paseo",
+  "archived_cli_sessions",
   "cli_junk",
+  "provider_orphans",
+  "missing_payloads",
+  "all_cli_sessions",
   "all_cleanable",
   "paseo_tree",
   "custom",
@@ -64,6 +112,11 @@ export const CliSessionSchema = z.object({
   createdAt: IsoDate.optional(),
   updatedAt: IsoDate.optional(),
   archivedAt: IsoDate.optional(),
+  providerState: ProviderSessionStateSchema.optional(),
+  storageState: SessionStorageStateSchema.optional(),
+  integrity: SessionIntegritySchema.optional(),
+  capabilities: SessionCapabilitiesSchema.optional(),
+  project: SessionProjectSchema.optional(),
   installed: z.boolean().default(true),
   protected: z.boolean().default(false),
   protectionReasons: z.array(ProtectionReasonSchema).default([]),
@@ -88,6 +141,7 @@ export const PaseoAgentSchema = z.object({
   lastStatus: z.string().optional(),
   parentAgentId: z.string().optional(),
   cliSessionId: z.string().optional(),
+  cliSessionMissing: z.boolean().optional(),
   waitingOnCount: z.number().int().nonnegative().default(0),
   nativeSubagentCount: z.number().int().nonnegative().default(0),
   children: z.array(z.string()).default([]),
@@ -138,11 +192,13 @@ export const SessionInventorySnapshotSchema = z.object({
   paseoAgents: z.array(PaseoAgentSchema),
   paseoRootTrees: z.array(PaseoRootTreeSchema),
   cliSessions: z.array(CliSessionSchema),
+  projects: z.array(SessionProjectSchema).default([]),
   runningProcesses: z.array(RunningProcessSchema).default([]),
   providers: z.array(ProviderSummarySchema).default([]),
   summary: z.object({
     activePaseoCount: z.number().int(),
     archivedPaseoCount: z.number().int(),
+    cleanableArchivedCount: z.number().int().nonnegative().optional(),
     paseoRootTreeCount: z.number().int(),
     cleanableArchivedBytes: z.number().nonnegative(),
     cliJunkCount: z.number().int(),
@@ -155,6 +211,7 @@ export const SessionInventorySnapshotSchema = z.object({
     totalCliDiskBytes: z.number().nonnegative(),
     paseoOrphanCount: z.number().int().default(0),
     paseoOrphanBytes: z.number().nonnegative().default(0),
+    paseoMissingCliCount: z.number().int().nonnegative().default(0),
     orphanFilesCount: z.number().int().default(0),
     orphanFilesBytes: z.number().nonnegative().default(0),
   }),

@@ -1,0 +1,97 @@
+{
+  "capturedAt": "2026-12-30T07:12:21.412Z",
+  "plugin": "paseo-session-manager",
+  "source": "/Users/huajin/Documents/Genius_Sync_Projects/paseo-session-manager",
+  "note": "Baseline before the extreme refactor. Mock command latency is fixed at 50 ms and touches no real session.",
+  "forceRefreshScans": [
+    {
+      "elapsedMs": 104.3,
+      "paseo": 5,
+      "cli": 10
+    },
+    {
+      "elapsedMs": 80,
+      "paseo": 5,
+      "cli": 10
+    },
+    {
+      "elapsedMs": 162.5,
+      "paseo": 5,
+      "cli": 10
+    },
+    {
+      "elapsedMs": 77,
+      "paseo": 5,
+      "cli": 10
+    },
+    {
+      "elapsedMs": 66.8,
+      "paseo": 5,
+      "cli": 10
+    }
+  ],
+  "mockDelete": {
+    "codex": [
+      {
+        "count": 1,
+        "elapsedMs": 51.9,
+        "calls": 1,
+        "peakConcurrency": 1
+      },
+      {
+        "count": 8,
+        "elapsedMs": 204.8,
+        "calls": 8,
+        "peakConcurrency": 2
+      },
+      {
+        "count": 17,
+        "elapsedMs": 467.9,
+        "calls": 17,
+        "peakConcurrency": 2
+      }
+    ],
+    "opencode": [
+      {
+        "count": 1,
+        "elapsedMs": 51.3,
+        "calls": 1,
+        "peakConcurrency": 1
+      },
+      {
+        "count": 8,
+        "elapsedMs": 204.7,
+        "calls": 8,
+        "peakConcurrency": 2
+      },
+      {
+        "count": 17,
+        "elapsedMs": 458.7,
+        "calls": 17,
+        "peakConcurrency": 2
+      }
+    ]
+  },
+  "historicalProductionSample": {
+    "durationMs": 3127,
+    "codexTargets": 16,
+    "paseoTargets": 1,
+    "succeeded": 18,
+    "reclaimedBytes": 40557357
+  },
+  "pluginReload": {
+    "elapsedMs": 903.8,
+    "exitCode": 0
+  },
+  "pluginProcesses": {
+    "count": 5,
+    "rssTotalKb": 722192,
+    "rssKb": [
+      98800,
+      200016,
+      143616,
+      120480,
+      159280
+    ]
+  }
+}

@@ -4,9 +4,12 @@ import type { SQLOutputValue } from "node:sqlite";
 import {
   getTableColumns,
   hasTable,
+  hasTableWithColumns,
   readRows,
+  readProjectedRows,
   sqliteFileBytes,
   withSqliteReadOnly,
+  withSqliteReadOnlyDetailed,
 } from "./sqlite-ro";
 import {
   inspectProcesses,
@@ -67,6 +70,9 @@ type ProjectIndexes = ContextIndexes<ProjectContext>;
 
 interface PaseoDbRow extends Record<string, SQLOutputValue> {}
 interface SubscriptionRow extends PaseoDbRow {}
+interface PaseoAgentDbRow extends PaseoDbRow {}
+interface ProviderSessionDbRow extends PaseoDbRow {}
+interface WorkspaceDbRow extends PaseoDbRow {}
 
 function asRecord(value: unknown): JsonRecord | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -187,18 +193,67 @@ async function loadWorkspaceContext(
 ): Promise<{
   workspaces: WorkspaceContext[];
   projects: ProjectContext[];
+  warning?: string;
 }> {
   const [projectsJson, workspacesJson] = await Promise.all([
     readJson(path.join(paseoHome, "projects", "projects.json")),
     readJson(path.join(paseoHome, "projects", "workspaces.v2.json")),
   ]);
-  const workspaces = collectRecords(workspacesJson?.value)
+  const legacyWorkspaces = collectRecords(workspacesJson?.value)
     .map(contextFromRecord)
     .filter((value): value is WorkspaceContext => Boolean(value));
   const projects = collectRecords(projectsJson?.value)
     .map(projectFromRecord)
     .filter((value): value is ProjectContext => Boolean(value));
-  return { workspaces, projects };
+
+  const dbFile = path.join(paseoHome, "paseo.db");
+  let dbWorkspaces: WorkspaceContext[] = [];
+  let warning: string | undefined;
+  try {
+    const stat = await fs.promises.stat(dbFile);
+    if (stat.isFile()) {
+      const detailed = await withSqliteReadOnlyDetailed(dbFile, (db) => {
+        if (!hasTableWithColumns(db, "workspaces", ["workspace_id", "record_json"])) {
+          return [] as WorkspaceDbRow[];
+        }
+        return readProjectedRows<WorkspaceDbRow>(db, "workspaces", [
+          "workspace_id",
+          "project_id",
+          "record_json",
+        ]);
+      });
+      dbWorkspaces = detailed.value
+        .map((row) => {
+          const record = parseJsonRecord(row.record_json) ?? {};
+          return contextFromRecord({
+            ...record,
+            id: asString(record.workspaceId) ?? asString(row.workspace_id),
+            workspaceId: asString(record.workspaceId) ?? asString(row.workspace_id),
+            projectId: asString(record.projectId) ?? asString(row.project_id),
+          });
+        })
+        .filter((value): value is WorkspaceContext => Boolean(value));
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      warning = `Paseo 工作区数据库读取失败: ${String(error)}`;
+    }
+  }
+
+  const workspaces = dbWorkspaces.length > 0 ? dbWorkspaces : legacyWorkspaces;
+  const projectsById = new Map<string, ProjectContext>();
+  for (const project of projects) {
+    if (project.id) projectsById.set(project.id, project);
+  }
+  for (const workspace of workspaces) {
+    if (!workspace.projectId || projectsById.has(workspace.projectId)) continue;
+    projectsById.set(workspace.projectId, {
+      id: workspace.projectId,
+      name: workspace.name,
+      path: workspace.path,
+    });
+  }
+  return { workspaces, projects: [...projectsById.values()], warning };
 }
 
 function contextIndexes<T extends { id?: string; path?: string }>(
@@ -218,6 +273,13 @@ function contextIndexes<T extends { id?: string; path?: string }>(
   };
 }
 
+function pathWithin(cwd: string | undefined, base: string | undefined): boolean {
+  if (!cwd || !base) return false;
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedBase = path.resolve(base);
+  return resolvedCwd === resolvedBase || resolvedCwd.startsWith(`${resolvedBase}${path.sep}`);
+}
+
 function chooseWorkspace(
   agent: JsonRecord,
   contexts: WorkspaceIndexes,
@@ -226,7 +288,7 @@ function chooseWorkspace(
   const cwd = asString(readField(agent, "cwd", "directory", "worktree"));
   return (
     (workspaceId ? contexts.byId.get(workspaceId) : undefined) ??
-    contexts.byPath.find((context) => cwd?.startsWith(context.path ?? ""))
+    contexts.byPath.find((context) => pathWithin(cwd, context.path))
   );
 }
 
@@ -240,8 +302,159 @@ function chooseProject(
   const cwd = asString(readField(agent, "cwd", "directory", "worktree"));
   return (
     (projectId ? projects.byId.get(projectId) : undefined) ??
-    projects.byPath.find((project) => cwd?.startsWith(project.path ?? ""))
+    projects.byPath.find((project) => pathWithin(cwd, project.path))
   );
+}
+
+function parseJsonRecord(value: unknown): JsonRecord | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try {
+    return asRecord(JSON.parse(value) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+function providerSessionId(value: unknown): string | undefined {
+  return cliId({ persistence: { sessionId: value } });
+}
+
+async function loadDatabaseAgents(
+  paseoHome: string,
+  workspaceContext: WorkspaceIndexes,
+  projectContext: ProjectIndexes,
+): Promise<{ available: boolean; agents: PaseoAgent[]; warning?: string }> {
+  const dbFile = path.join(paseoHome, "paseo.db");
+  try {
+    const stat = await fs.promises.stat(dbFile);
+    if (!stat.isFile()) return { available: false, agents: [] };
+    const detailed = await withSqliteReadOnlyDetailed(dbFile, (db) => {
+      const hasAgentsTable = hasTableWithColumns(db, "agents", [
+        "id",
+        "provider",
+        "cwd",
+        "record_json",
+      ]);
+      if (!hasAgentsTable) {
+        return {
+          hasAgentsTable,
+          agents: [] as PaseoAgentDbRow[],
+          providerSessions: [] as ProviderSessionDbRow[],
+        };
+      }
+      const agents = readProjectedRows<PaseoAgentDbRow>(db, "agents", [
+        "id",
+        "provider",
+        "cwd",
+        "workspace_id",
+        "title",
+        "last_status",
+        "created_at",
+        "updated_at",
+        "last_activity_at",
+        "archived_at",
+        "record_json",
+      ]);
+      const providerSessions = hasTableWithColumns(
+        db,
+        "agent_provider_sessions",
+        ["agent_id", "provider", "session_id"],
+      )
+        ? readProjectedRows<ProviderSessionDbRow>(db, "agent_provider_sessions", [
+          "agent_id",
+          "provider",
+          "session_id",
+          "is_current",
+          "is_session_id",
+        ])
+        : [];
+      return { hasAgentsTable, agents, providerSessions };
+    });
+    if (!detailed.value.hasAgentsTable) {
+      return { available: false, agents: [] };
+    }
+
+    const providerSessions = new Map<string, ProviderSessionDbRow[]>();
+    for (const row of detailed.value.providerSessions) {
+      const agentId = asString(row.agent_id);
+      if (!agentId) continue;
+      const rows = providerSessions.get(agentId) ?? [];
+      rows.push(row);
+      providerSessions.set(agentId, rows);
+    }
+    const agents: PaseoAgent[] = detailed.value.agents
+      .map((row): PaseoAgent | undefined => {
+        const record = parseJsonRecord(row.record_json) ?? {};
+        const id = asString(record.id) ?? asString(row.id);
+        if (!id) return undefined;
+        const normalized: JsonRecord = {
+          ...record,
+          id,
+          provider: asString(record.provider) ?? asString(row.provider),
+          cwd: asString(record.cwd) ?? asString(row.cwd),
+          workspaceId: asString(record.workspaceId) ?? asString(row.workspace_id),
+          title: asString(record.title) ?? asString(row.title),
+          lastStatus: asString(record.lastStatus) ?? asString(row.last_status),
+          createdAt: record.createdAt ?? row.created_at,
+          updatedAt: record.updatedAt ?? row.updated_at,
+          lastActivityAt: record.lastActivityAt ?? row.last_activity_at,
+          archivedAt: record.archivedAt ?? row.archived_at,
+        };
+        const workspace = chooseWorkspace(normalized, workspaceContext);
+        const project = chooseProject(normalized, workspace, projectContext);
+        const provider = asString(normalized.provider);
+        const sessionFallback = providerSessions
+          .get(id)
+          ?.slice()
+          .sort((left, right) =>
+            Number(right.is_current ?? 0) - Number(left.is_current ?? 0) ||
+            Number(right.is_session_id ?? 0) - Number(left.is_session_id ?? 0),
+          )
+          .map((candidate) => providerSessionId(candidate.session_id))
+          .find((value): value is string => Boolean(value));
+        return {
+          id,
+          provider,
+          cwd: asString(normalized.cwd),
+          workspaceId: asString(normalized.workspaceId) ?? workspace?.id,
+          workspaceName:
+            asString(normalized.workspaceName) ?? workspace?.name,
+          branch: asString(normalized.branch) ?? workspace?.branch,
+          projectName:
+            asString(normalized.projectName) ?? project?.name,
+          projectId:
+            asString(normalized.projectId) ?? project?.id ?? workspace?.projectId,
+          title: asString(normalized.title),
+          createdAt: normalizeTimestampToIso(normalized.createdAt),
+          updatedAt: normalizeTimestampToIso(normalized.updatedAt),
+          lastActivityAt: normalizeTimestampToIso(normalized.lastActivityAt),
+          archivedAt: normalizeTimestampToIso(normalized.archivedAt),
+          lastStatus: asString(normalized.lastStatus),
+          parentAgentId: extractParentAgentId(normalized),
+          cliSessionId: cliId(normalized) ?? sessionFallback,
+          waitingOnCount: 0,
+          nativeSubagentCount: 0,
+          children: [],
+          protected: false,
+          protectionReasons: [],
+          // Agents are rows inside paseo.db. Deleting a row does not reclaim
+          // that SQLite file's allocated pages, so it must not be reported as
+          // immediately reclaimable disk space.
+          bytes: 0,
+        } satisfies PaseoAgent;
+      })
+      .filter((agent): agent is PaseoAgent => Boolean(agent));
+    return { available: true, agents };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { available: false, agents: [] };
+    }
+    return {
+      available: false,
+      agents: [],
+      warning: `Paseo Agent 数据库读取失败: ${String(error)}`,
+    };
+  }
 }
 
 function extractParentAgentId(raw: JsonRecord): string | undefined {
@@ -302,61 +515,72 @@ export async function scanPaseoCore(
   const warnings: string[] = [];
   const agents: PaseoAgent[] = [];
   const contexts = await loadWorkspaceContext(paths.paseoHome);
+  if (contexts.warning) warnings.push(contexts.warning);
   const workspaceContext = contextIndexes(contexts.workspaces);
   const projectContext = contextIndexes(contexts.projects);
-  const agentDir = path.join(paths.paseoHome, "agents");
-  const agentFiles = await walkJson(agentDir);
-  const scannedAgents = await mapWithConcurrency(agentFiles, 32, async (file) => {
-    const loaded = await readJson(file);
-    const raw = asRecord(loaded?.value);
-    if (!raw || typeof raw.id !== "string") {
-      return { file, agent: undefined };
-    }
+  const databaseAgents = await loadDatabaseAgents(
+    paths.paseoHome,
+    workspaceContext,
+    projectContext,
+  );
+  if (databaseAgents.warning) warnings.push(databaseAgents.warning);
+  if (databaseAgents.available && databaseAgents.agents.length > 0) {
+    agents.push(...databaseAgents.agents);
+  } else {
+    const agentDir = path.join(paths.paseoHome, "agents");
+    const agentFiles = await walkJson(agentDir);
+    const scannedAgents = await mapWithConcurrency(agentFiles, 32, async (file) => {
+      const loaded = await readJson(file);
+      const raw = asRecord(loaded?.value);
+      if (!raw || typeof raw.id !== "string") {
+        return { file, agent: undefined };
+      }
 
-    const workspace = chooseWorkspace(raw, workspaceContext);
-    const project = chooseProject(raw, workspace, projectContext);
-    const cwd = asString(readField(raw, "cwd", "directory", "worktree"));
-    const provider = asString(readField(raw, "provider", "cliProvider", "cli_provider"));
-    const workspaceId =
-      asString(readField(raw, "workspaceId", "workspace_id")) ?? workspace?.id;
-    return {
-      file,
-      agent: {
-        id: raw.id,
-        provider,
-        cwd,
-        workspaceId,
-        workspaceName:
-          asString(readField(raw, "workspaceName", "workspace_name")) ?? workspace?.name,
-        branch: asString(readField(raw, "branch", "branchName")) ?? workspace?.branch,
-        projectName:
-          asString(readField(raw, "projectName", "project_name")) ?? project?.name,
-        projectId:
-          asString(readField(raw, "projectId", "project_id")) ?? project?.id,
-        title: asString(readField(raw, "title", "name")),
-        createdAt: normalizeTimestampToIso(raw.createdAt ?? raw.created_at),
-        updatedAt: normalizeTimestampToIso(raw.updatedAt ?? raw.updated_at),
-        lastActivityAt: normalizeTimestampToIso(
-          raw.lastActivityAt ?? raw.last_activity_at,
-        ),
-        archivedAt: normalizeTimestampToIso(raw.archivedAt ?? raw.archived_at),
-        lastStatus: asString(readField(raw, "lastStatus", "last_status", "status")),
-        parentAgentId: extractParentAgentId(raw),
-        cliSessionId: cliId(raw),
-        waitingOnCount: 0,
-        nativeSubagentCount: 0,
-        children: [],
-        protected: false,
-        protectionReasons: [],
-        bytes: loaded?.bytes ?? 0,
-      } satisfies PaseoAgent,
-    };
-  });
-  for (const result of scannedAgents) {
-    if (result.agent) {
-      agents.push(result.agent);
-    } else {
-      warnings.push(`无法读取 Agent 文件 ${result.file}`);
+      const workspace = chooseWorkspace(raw, workspaceContext);
+      const project = chooseProject(raw, workspace, projectContext);
+      const cwd = asString(readField(raw, "cwd", "directory", "worktree"));
+      const provider = asString(readField(raw, "provider", "cliProvider", "cli_provider"));
+      const workspaceId =
+        asString(readField(raw, "workspaceId", "workspace_id")) ?? workspace?.id;
+      return {
+        file,
+        agent: {
+          id: raw.id,
+          provider,
+          cwd,
+          workspaceId,
+          workspaceName:
+            asString(readField(raw, "workspaceName", "workspace_name")) ?? workspace?.name,
+          branch: asString(readField(raw, "branch", "branchName")) ?? workspace?.branch,
+          projectName:
+            asString(readField(raw, "projectName", "project_name")) ?? project?.name,
+          projectId:
+            asString(readField(raw, "projectId", "project_id")) ?? project?.id,
+          title: asString(readField(raw, "title", "name")),
+          createdAt: normalizeTimestampToIso(raw.createdAt ?? raw.created_at),
+          updatedAt: normalizeTimestampToIso(raw.updatedAt ?? raw.updated_at),
+          lastActivityAt: normalizeTimestampToIso(
+            raw.lastActivityAt ?? raw.last_activity_at,
+          ),
+          archivedAt: normalizeTimestampToIso(raw.archivedAt ?? raw.archived_at),
+          lastStatus: asString(readField(raw, "lastStatus", "last_status", "status")),
+          parentAgentId: extractParentAgentId(raw),
+          cliSessionId: cliId(raw),
+          waitingOnCount: 0,
+          nativeSubagentCount: 0,
+          children: [],
+          protected: false,
+          protectionReasons: [],
+          bytes: loaded?.bytes ?? 0,
+        } satisfies PaseoAgent,
+      };
+    });
+    for (const result of scannedAgents) {
+      if (result.agent) {
+        agents.push(result.agent);
+      } else {
+        warnings.push(`无法读取 Agent 文件 ${result.file}`);
+      }
     }
   }
 

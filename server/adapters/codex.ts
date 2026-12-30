@@ -440,10 +440,15 @@ async function verifyCodexSessionAbsent(
   }
 }
 
+type CodexDeleteEntry = { id: string; safeId: string };
+type OrderedCodexDeleteEntry = CodexDeleteEntry & { depth: number };
+
+const CODEX_DELETE_CONCURRENCY = 2;
+
 function orderCodexIdsChildrenFirst(
-  entries: Array<{ id: string; safeId: string }>,
+  entries: CodexDeleteEntry[],
   runtime: AdapterRuntime,
-): Array<{ id: string; safeId: string }> {
+): OrderedCodexDeleteEntry[] {
   const sessionList = runtime.sessions instanceof Map
     ? [...runtime.sessions.values()]
     : runtime.sessions ?? [];
@@ -469,9 +474,9 @@ function orderCodexIdsChildrenFirst(
     depthMemo.set(lowerId, value);
     return value;
   };
-  return [...entries].sort(
-    (left, right) => depth(right.safeId.toLowerCase()) - depth(left.safeId.toLowerCase()),
-  );
+  return entries
+    .map((entry) => ({ ...entry, depth: depth(entry.safeId.toLowerCase()) }))
+    .sort((left, right) => right.depth - left.depth);
 }
 
 async function deleteCodexSessions(ids: string[], runtime: AdapterRuntime = {}): Promise<AdapterOperationResult> {
@@ -499,7 +504,7 @@ async function deleteCodexSessions(ids: string[], runtime: AdapterRuntime = {}):
     codexHome,
     ordered.map((entry) => entry.safeId),
   );
-  for (const { id, safeId } of ordered) {
+  const deleteOne = async ({ id, safeId }: CodexDeleteEntry): Promise<{ id: string; error?: string }> => {
     try {
       const session = runtimeSession(runtime, id);
       const diskOnly = session?.category === "orphan_files" || session?.metadata?.diskOnly === true;
@@ -523,9 +528,24 @@ async function deleteCodexSessions(ids: string[], runtime: AdapterRuntime = {}):
           }
         }
       }
-      succeededIds.push(id);
+      return { id };
     } catch (error) {
-      failedIds.push({ id, error: safeError(error, "Codex 删除失败") });
+      return { id, error: safeError(error, "Codex 删除失败") };
+    }
+  };
+
+  let offset = 0;
+  while (offset < ordered.length) {
+    const depth = ordered[offset]?.depth;
+    const batch: OrderedCodexDeleteEntry[] = [];
+    while (ordered[offset]?.depth === depth) {
+      batch.push(ordered[offset]);
+      offset += 1;
+    }
+    const results = await mapWithConcurrency(batch, CODEX_DELETE_CONCURRENCY, deleteOne);
+    for (const result of results) {
+      if (result.error) failedIds.push({ id: result.id, error: result.error });
+      else succeededIds.push(result.id);
     }
   }
   return { succeededIds, failedIds };
@@ -543,6 +563,7 @@ async function unarchiveCodexSession(id: string, runtime: AdapterRuntime = {}): 
 }
 export const codexAdapter: CliSessionAdapter = {
   id: "codex", label: "Codex", deleteSessions: deleteCodexSessions, archiveSession: archiveCodexSession, unarchiveSession: unarchiveCodexSession,
+  capabilities: { delete: true, archive: true, unarchive: true },
   async scan(ctx) {
     const dbFile = await highestStateFile(ctx.paths.codexHome);
     let rows: CodexRow[] = [];
@@ -583,7 +604,7 @@ export const codexAdapter: CliSessionAdapter = {
           const valid = hasTableWithColumns(db, "threads", ["id"]);
           return {
             valid,
-            rows: valid ? readProjectedRows<CodexRow>(db, "threads", ["id", "rollout_path", "created_at", "updated_at", "archived_at", "archived", "source", "title", "cwd", "model", "step_count", "tokens_used", "originator", "git_branch", "attached_thread_parent_id", "thread_source", "name"]) : [],
+            rows: valid ? readProjectedRows<CodexRow>(db, "threads", ["id", "rollout_path", "created_at", "updated_at", "archived_at", "archived", "source", "title", "cwd", "model", "step_count", "tokens_used", "originator", "git_branch", "project_id", "attached_thread_parent_id", "thread_source", "name"]) : [],
           edges: readProjectedRows<CodexRow>(db, "thread_spawn_edges", ["parent_thread_id", "child_thread_id"]),
           };
         });
@@ -645,6 +666,10 @@ export const codexAdapter: CliSessionAdapter = {
       const metadata: Record<string, unknown> = {};
       if (missing) metadata.rolloutMissing = true;
       if (activeTurns.has(lowerId)) metadata.activeTurn = true;
+      const projectId = stringValue(row.project_id);
+      const gitBranch = stringValue(row.git_branch);
+      if (projectId) metadata.projectId = projectId;
+      if (gitBranch) metadata.gitBranch = gitBranch;
       return {
         id, provider: "codex", title: stringValue(row.title) ?? stringValue(row.name) ?? stringValue(catalogRow?.display_title), category,
         subCategory: sourceIndicates(row.source, "guardian") || source?.type === "guardian" ? "guardian" : undefined,

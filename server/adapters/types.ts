@@ -1,4 +1,9 @@
-import type { CliProviderId, CliSession, PaseoAgent } from "../../shared/session-contracts";
+import type {
+  CliProviderId,
+  CliSession,
+  PaseoAgent,
+  SessionCapabilities,
+} from "../../shared/session-contracts";
 import type { PaseoScanResult } from "../paseo-scanner";
 import type { CommandRunner } from "../cli-runner";
 
@@ -47,9 +52,14 @@ export interface AdapterOperationResult {
   failedIds?: Array<{ id: string; error: string }>;
 }
 
+export type CliSessionAction = "delete" | "archive" | "unarchive" | "compact";
+
+export type CliSessionCapabilities = Partial<SessionCapabilities>;
+
 export interface CliSessionAdapter {
   id: CliProviderId;
   label: string;
+  capabilities?: CliSessionCapabilities;
   scan(ctx: ScannerContext): Promise<CliSession[]>;
   deleteSessions?: (
     ids: string[],

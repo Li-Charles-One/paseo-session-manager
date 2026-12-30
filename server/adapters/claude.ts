@@ -276,6 +276,7 @@ export const claudeAdapter: CliSessionAdapter = {
   id: "claude",
   label: "Claude Code",
   deleteSessions: deleteClaudeSessions,
+  capabilities: { delete: true },
   async scan(ctx) {
     const root = path.join(ctx.paths.claudeHome, "projects");
     const rootStatPromise = fs.promises.stat(root).catch(() => undefined);

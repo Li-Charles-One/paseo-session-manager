@@ -6,6 +6,8 @@ import {
   isCleanableJunkCliCategory,
   type CliProviderId,
   type CliSession,
+  type SessionCapabilities,
+  type SessionProject,
   type PaseoAgent,
   type ProviderSummary,
   type SessionInventorySnapshot,
@@ -19,7 +21,7 @@ import {
   isActiveAgent,
   type PaseoScanResult,
 } from "./paseo-scanner";
-import { cliAdapters } from "./adapters/registry";
+import { cliAdapters, cliAdapterRegistry } from "./adapters/registry";
 import type { ScanPaths } from "./adapters/types";
 import { createProtectionEvaluator } from "./protection";
 import { mapWithConcurrency } from "./concurrency";
@@ -79,6 +81,93 @@ function isRunningCliSession(session: CliSession): boolean {
     session.metadata?.busy === true ||
     session.metadata?.recentActivity === true
   );
+}
+
+function capabilitiesForProvider(provider: CliProviderId): SessionCapabilities {
+  const declared = cliAdapterRegistry.get(provider)?.capabilities ?? {};
+  return {
+    delete: declared.delete === true,
+    archive: declared.archive === true,
+    unarchive: declared.unarchive === true,
+    compact: declared.compact === true,
+    stop: declared.stop === true,
+  };
+}
+
+function providerFirstState(session: CliSession): {
+  providerState: NonNullable<CliSession["providerState"]>;
+  storageState: NonNullable<CliSession["storageState"]>;
+  integrity: NonNullable<CliSession["integrity"]>;
+} {
+  const diskOnly = session.category === "orphan_files" || session.metadata?.diskOnly === true;
+  const missing = session.category === "ghost_record" || session.rolloutMissing === true;
+  const indexPresent = !diskOnly;
+  const payloadPresent = !missing && !diskOnly;
+  const issues: string[] = [];
+  if (!indexPresent) issues.push("index_missing");
+  if (!payloadPresent) issues.push("payload_missing");
+  const providerState = missing
+    ? "missing"
+    : diskOnly
+      ? "disk_only"
+      : session.archived
+        ? "archived"
+        : isRunningCliSession(session)
+          ? "active"
+          : "idle";
+  return {
+    providerState,
+    storageState: {
+      indexPresent,
+      payloadPresent,
+      diskOnly,
+      backupCount: typeof session.metadata?.backupCount === "number"
+        ? Math.max(0, Math.floor(session.metadata.backupCount))
+        : 0,
+    },
+    integrity: {
+      indexPayloadMatch: indexPresent && payloadPresent,
+      issues,
+    },
+  };
+}
+
+function hydrateProviderFirstModel(sessions: CliSession[]): SessionProject[] {
+  const projects = new Map<string, SessionProject>();
+  for (const session of sessions) {
+    const state = providerFirstState(session);
+    session.providerState = state.providerState;
+    session.storageState = state.storageState;
+    session.integrity = state.integrity;
+    session.capabilities = capabilitiesForProvider(session.provider);
+    const metadata = session.metadata ?? {};
+    const projectId = typeof metadata.projectId === "string" ? metadata.projectId : undefined;
+    const workspaceId = typeof metadata.workspaceId === "string" ? metadata.workspaceId : undefined;
+    const workspaceName = typeof metadata.workspaceName === "string" ? metadata.workspaceName : undefined;
+    const projectName = typeof metadata.projectName === "string" ? metadata.projectName : undefined;
+    const branch = typeof metadata.gitBranch === "string" ? metadata.gitBranch : undefined;
+    if (!session.cwd && !projectId && !workspaceId) {
+      continue;
+    }
+    const cwd = session.cwd ? path.resolve(session.cwd) : undefined;
+    const id = projectId ?? cwd ?? workspaceId as string;
+    const project: SessionProject = {
+      id,
+      name: projectName ?? workspaceName ?? (cwd ? path.basename(cwd) || cwd : id),
+      cwd,
+      workspaceId,
+      workspaceName,
+      branch,
+      sources: [
+        ...(projectId ? ["provider_project"] : []),
+        ...(workspaceId ? ["provider_workspace"] : []),
+        ...(cwd ? ["cwd"] : []),
+      ],
+    };
+    session.project = project;
+    projects.set(id, project);
+  }
+  return [...projects.values()].sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function processProvider(kind: ProcessInfo["kind"]): CliProviderId {
@@ -169,7 +258,11 @@ function protectSessions(
   }
 }
 
-async function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): Promise<void> {
+async function linkPaseoAndCli(
+  paseo: PaseoScanResult,
+  sessions: CliSession[],
+  missingCheckProviders: Set<CliProviderId> = new Set(),
+): Promise<void> {
   const paseoManagedCwd = /(?:^|[/\\])\.paseo[/\\](?:worktrees|workspaces|managed)(?:[/\\]|$)/i;
   const activeCwds = new Set(
     paseo.agents
@@ -211,6 +304,18 @@ async function linkPaseoAndCli(paseo: PaseoScanResult, sessions: CliSession[]): 
       paseo.rootAgentIdByAgentId ?? paseo.rootAgentById
     )?.get(linked.id);
     session.category = linked.archivedAt ? "paseo_archived" : "paseo_active";
+  }
+  const cliKeys = new Set(sessions.map((session) => `${session.provider}:${session.id}`));
+  for (const agent of paseo.agents) {
+    if (
+      !agent.provider ||
+      !agent.cliSessionId ||
+      !missingCheckProviders.has(agent.provider as CliProviderId)
+    ) {
+      agent.cliSessionMissing = undefined;
+      continue;
+    }
+    agent.cliSessionMissing = !cliKeys.has(`${agent.provider}:${agent.cliSessionId}`);
   }
 }
 
@@ -486,12 +591,16 @@ async function scanSessionsUncached(
   });
   const processesPromise = inspectProcesses(options.listProcesses, warnings);
   const installedPromise = installedProviders(paths);
+  const successfulAdapterProviders = new Set<CliProviderId>();
   const adapterPromises = cliAdapters.map((adapter) =>
     adapter.scan({
       paths,
       warnings,
       listProcesses: options.listProcesses,
       providerStats,
+    }).then((sessions) => {
+      successfulAdapterProviders.add(adapter.id);
+      return sessions;
     }).catch((error) => {
       warnings.push(`${adapter.label} 扫描失败: ${String(error)}`);
       return [] as CliSession[];
@@ -506,8 +615,21 @@ async function scanSessionsUncached(
   ]);
   warnings.push(...paseo.warnings);
   const unique = uniqueSessions(adapterResults.flat());
-  await linkPaseoAndCli(paseo, unique);
+  const missingCheckProviders = new Set(
+    [...successfulAdapterProviders].filter((provider) => installed[provider]),
+  );
+  await linkPaseoAndCli(paseo, unique, missingCheckProviders);
+  const missingPaseoCliCount = paseo.agents.filter((agent) => agent.cliSessionMissing).length;
+  const projects = hydrateProviderFirstModel(unique);
   protectSessions(paseo.agents, unique, processes, callerEnv);
+  if (missingPaseoCliCount > 0) {
+    const cleanableMissingCount = paseo.agents.filter(
+      (agent) => agent.cliSessionMissing && !agent.protected,
+    ).length;
+    warnings.push(
+      `检测到 ${missingPaseoCliCount} 条 Paseo 会话引用的底层 CLI 记录已不存在，其中 ${cleanableMissingCount} 条可从 Paseo 页面清理残留`,
+    );
+  }
   applyTreeCliBytes(paseo, unique);
 
   const byKey = new Map(unique.map((session) => [sessionKey(session), session]));
@@ -515,19 +637,27 @@ async function scanSessionsUncached(
   const junkBytes = bytesForKeys(cleanableSets.junk, byKey);
   const standaloneBytes = bytesForKeys(cleanableSets.standalone, byKey);
   let cleanableAgentBytes = 0;
+  let cleanableArchivedCount = 0;
   let activePaseoCount = 0;
   let archivedPaseoCount = 0;
   let paseoOrphanCount = 0;
   let paseoOrphanBytes = 0;
+  let paseoMissingCliCount = 0;
   let orphanFilesCount = 0;
   let orphanFilesBytes = 0;
   let sessionBytes = 0;
   for (const agent of paseo.agents) {
     if (agent.archivedAt) {
       archivedPaseoCount += 1;
-      if (!agent.protected) cleanableAgentBytes += agent.bytes;
+      if (!agent.protected) {
+        cleanableArchivedCount += 1;
+        cleanableAgentBytes += agent.bytes;
+      }
     } else {
       activePaseoCount += 1;
+    }
+    if (agent.cliSessionMissing) {
+      paseoMissingCliCount += 1;
     }
   }
   for (const session of unique) {
@@ -566,17 +696,20 @@ async function scanSessionsUncached(
     paseoAgents: paseo.agents,
     paseoRootTrees: paseo.rootTrees,
     cliSessions: unique,
+    projects,
     runningProcesses,
     providers,
     summary: {
       activePaseoCount,
       archivedPaseoCount,
+      cleanableArchivedCount,
       paseoRootTreeCount: paseo.rootTrees.length,
       cleanableArchivedBytes,
       cliJunkCount: cleanableSets.junk.size,
       cliJunkBytes: junkBytes,
       paseoOrphanCount,
       paseoOrphanBytes,
+      paseoMissingCliCount,
       orphanFilesCount,
       orphanFilesBytes,
       standaloneCliCount: cleanableSets.standalone.size,

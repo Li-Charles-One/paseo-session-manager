@@ -37,10 +37,11 @@ export function CleanupModal({ open, onOpenChange, theme, hostId, request, inven
   const queryClient = useQueryClient();
   const toast = useToast();
   const [cascadeOverride, setCascadeOverride] = useState<{ request: CleanupRequest; value: boolean } | null>(null);
-  const effectiveCascade = open && request && cascadeOverride?.request === request ? cascadeOverride.value : Boolean(request?.cascadeDeleteCli);
   const [showDetails, setShowDetails] = useState(false);
   const [result, setResult] = useState<CleanupResult | null>(null);
-  const currentRequest = useMemo(() => ({ ...request, cascadeDeleteCli: effectiveCascade }), [request, effectiveCascade]);
+  const [activeRequest, setActiveRequest] = useState<CleanupRequest>(request);
+  const effectiveCascade = open && cascadeOverride?.request === activeRequest ? cascadeOverride.value : Boolean(activeRequest?.cascadeDeleteCli);
+  const currentRequest = useMemo(() => ({ ...activeRequest, cascadeDeleteCli: effectiveCascade }), [activeRequest, effectiveCascade]);
   const previewQuery = useQuery<CleanupPreview>({ queryKey: ["session-manager", "preview", hostId, currentRequest], queryFn: () => preview(currentRequest), enabled: open && !result, refetchInterval: false, staleTime: 0, gcTime: 0 });
   const mutation = useMutation({
     mutationFn: () => execute({ ...currentRequest, confirm: true }),
@@ -60,6 +61,7 @@ export function CleanupModal({ open, onOpenChange, theme, hostId, request, inven
       return;
     }
     setShowDetails(false);
+    setActiveRequest(request);
     setResult(null);
     resetMutation();
   }, [open, request, resetMutation]);
@@ -73,7 +75,7 @@ export function CleanupModal({ open, onOpenChange, theme, hostId, request, inven
 
   return <Modal title={result ? "清理回执" : "确认彻底清理"} open={open} onOpenChange={(nextOpen) => { if (!nextOpen && result) onCompleted?.(); onOpenChange(nextOpen); }}>
     <Modal.Content>
-      {result ? <ReceiptView theme={theme} result={result} onDone={() => onOpenChange(false)} /> : <View style={{ gap: 12 }}>
+      {result ? <ReceiptView theme={theme} result={result} cascadeDeleteCli={activeRequest.cascadeDeleteCli} onDone={() => onOpenChange(false)} onRetry={(retryRequest) => { setActiveRequest(retryRequest); setResult(null); resetMutation(); }} /> : <View style={{ gap: 12 }}>
         <SurfacePanel theme={theme} padding={16}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600" }}>预计释放</Text>
           {previewQuery.isLoading ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.base ?? 14, marginTop: 6 }}>正在计算安全清单…</Text> : previewQuery.isError ? <Text style={{ color: theme.colors.statusDanger, fontSize: theme.fontSize?.base ?? 14, marginTop: 6 }}>暂时无法生成清单，请关闭后重试。</Text> : <>
@@ -106,14 +108,20 @@ export function CleanupModal({ open, onOpenChange, theme, hostId, request, inven
   </Modal>;
 }
 
-function ReceiptView({ theme, result, onDone }: { theme: DesignTheme; result: CleanupResult; onDone(): void }) {
+function ReceiptView({ theme, result, cascadeDeleteCli, onDone, onRetry }: { theme: DesignTheme; result: CleanupResult; cascadeDeleteCli: boolean; onDone(): void; onRetry(retryRequest: CleanupRequest): void }) {
+  const failedPaseoAgentIds = result.failed.filter((item) => item.kind === "paseo_agent").map((item) => item.id);
+  const failedCliTargets = result.failed.flatMap((item) => item.kind === "cli_session" && item.provider ? [{ provider: item.provider, sessionId: item.id }] : []);
+  const retryable = failedPaseoAgentIds.length > 0 || failedCliTargets.length > 0;
   return <View style={{ gap: 12 }}><SurfacePanel theme={theme} padding={16}>
-    <Text style={{ color: theme.colors.statusSuccess, fontSize: theme.fontSize?.lg ?? 16, fontWeight: "700" }}>清理已完成</Text>
+    <Text style={{ color: result.failed.length > 0 ? theme.colors.statusWarning : theme.colors.statusSuccess, fontSize: theme.fontSize?.lg ?? 16, fontWeight: "700" }}>{result.failed.length > 0 ? "清理部分完成" : "清理已完成"}</Text>
     <Text style={[TABULAR_NUMS, { color: theme.colors.statusSuccess, fontSize: theme.fontSize?.["2xl"] ?? 24, fontWeight: "700", marginTop: 6 }]}>{formatBytes(result.reclaimedBytes)}</Text>
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 4 }}>成功清理 Paseo {result.paseoDeletedCount} 条、底层 CLI {result.cliDeletedCount} 条</Text>
   </SurfacePanel>
   {result.failed.length > 0 ? <SurfacePanel theme={theme} padding={16}><Text style={{ color: theme.colors.statusDanger, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>有几项没有清理</Text><ScrollView style={{ maxHeight: 180, marginTop: 8 }}>{result.failed.map((failure) => <Text key={`${failure.kind}-${failure.id}`} style={{ color: theme.colors.statusDanger, fontSize: theme.fontSize?.sm ?? 12, marginBottom: 6 }}>{failure.id}：{failure.error}</Text>)}</ScrollView></SurfacePanel> : null}
-  <ActionButton theme={theme} label="完成" onPress={onDone} /></View>;
+  <View style={styles.rowBetween}>
+    <ActionButton theme={theme} label={result.failed.length > 0 ? "关闭" : "完成"} onPress={onDone} />
+    {retryable ? <ActionButton theme={theme} label="重试失败项" variant="tinted" tone="danger" onPress={() => onRetry({ preset: "custom", cascadeDeleteCli, includeNativeSubagents: true, paseoAgentIds: failedPaseoAgentIds.length > 0 ? failedPaseoAgentIds : undefined, cliTargets: failedCliTargets.length > 0 ? failedCliTargets : undefined })} /> : null}
+  </View></View>;
 }
 
 export function presetRequest(preset: CleanupPreset, cascadeDeleteCli = true): CleanupRequest {

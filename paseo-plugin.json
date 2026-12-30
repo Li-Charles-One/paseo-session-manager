@@ -1,7 +1,7 @@
 {
   "id": "paseo-session-manager",
-  "name": "会话清理与管理",
-  "description": "查看 Paseo 与底层 CLI 会话，安全清理已归档历史和无用残留。",
+  "name": "全量 CLI 会话管理",
+  "description": "统一发现和管理本机各类 CLI 会话，按 provider 原生能力安全清理。",
   "media": [],
   "requirements": {
     "paseo": ">=0.22.4"

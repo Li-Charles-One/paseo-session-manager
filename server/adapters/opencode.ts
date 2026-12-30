@@ -19,6 +19,8 @@ import { mapWithConcurrency } from "../concurrency";
 
 interface OpenCodeRow extends Record<string, SQLOutputValue> {}
 
+const OPENCODE_DELETE_CONCURRENCY = 2;
+
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
@@ -94,18 +96,33 @@ async function deleteOpenCodeSessions(
     depthMemo.set(id, value);
     return value;
   };
-  safeIds.sort((left, right) => depth(right) - depth(left));
-  for (const id of safeIds) {
-    try {
-      await invokeCommand(
-        runtimeCommandRunner(runtime),
-        binary,
-        ["session", "delete", id],
-        { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
-      );
-      succeededIds.push(id);
-    } catch (error) {
-      failedIds.push({ id, error: String(error) });
+  const ordered = safeIds
+    .map((id) => ({ id, depth: depth(id) }))
+    .sort((left, right) => right.depth - left.depth);
+  let offset = 0;
+  while (offset < ordered.length) {
+    const currentDepth = ordered[offset]?.depth;
+    const batch: Array<{ id: string; depth: number }> = [];
+    while (ordered[offset]?.depth === currentDepth) {
+      batch.push(ordered[offset]);
+      offset += 1;
+    }
+    const results = await mapWithConcurrency(batch, OPENCODE_DELETE_CONCURRENCY, async ({ id }) => {
+      try {
+        await invokeCommand(
+          runtimeCommandRunner(runtime),
+          binary,
+          ["session", "delete", id],
+          { timeout: runtime.timeoutMs ?? runtime.timeout, maxBuffer: runtime.maxBuffer, env: runtime.env },
+        );
+        return { id, error: undefined };
+      } catch (error) {
+        return { id, error: String(error) };
+      }
+    });
+    for (const result of results) {
+      if (result.error) failedIds.push({ id: result.id, error: result.error });
+      else succeededIds.push(result.id);
     }
   }
   return { succeededIds, failedIds };
@@ -115,6 +132,7 @@ export const opencodeAdapter: CliSessionAdapter = {
   id: "opencode",
   label: "OpenCode",
   deleteSessions: deleteOpenCodeSessions,
+  capabilities: { delete: true },
   async scan(ctx) {
     const dbFile = path.join(ctx.paths.opencodeHome, "opencode.db");
     const dbExists = await fs.promises.stat(dbFile).catch(() => undefined);
@@ -137,6 +155,8 @@ export const opencodeAdapter: CliSessionAdapter = {
                 "parent_id",
                 "directory",
                 "cwd",
+                "project_id",
+                "workspace_id",
                 "title",
                 "model",
                 "time_created",
@@ -154,7 +174,7 @@ export const opencodeAdapter: CliSessionAdapter = {
           localRows.push(...v2Rows);
           const byId = new Map(v2Rows.map((row) => [stringValue(row.id), row]));
           for (const row of readProjectedRows<OpenCodeRow>(db, "session", [
-            "id", "parent_id", "directory", "cwd", "title", "model",
+            "id", "parent_id", "directory", "cwd", "project_id", "workspace_id", "title", "model",
             "time_created", "time_updated", "time_archived", "step_count",
             "tokens_used", "tokens_input", "tokens_output", "tokens_reasoning",
             "time_busy", "time_idle",
@@ -289,10 +309,14 @@ export const opencodeAdapter: CliSessionAdapter = {
         protected: false,
         protectionReasons: [],
         sourceClient: "OpenCode",
-        metadata: numberValue(row.time_busy) !== undefined &&
+        metadata: {
+          ...(stringValue(row.project_id) ? { projectId: stringValue(row.project_id) } : {}),
+          ...(stringValue(row.workspace_id) ? { workspaceId: stringValue(row.workspace_id) } : {}),
+          ...(numberValue(row.time_busy) !== undefined &&
           (numberValue(row.time_busy) ?? 0) > 0 &&
           (!(numberValue(row.time_idle) ?? 0) || (numberValue(row.time_busy) ?? 0) > (numberValue(row.time_idle) ?? 0))
-          ? { busy: true } : undefined,
+            ? { busy: true } : {}),
+        },
       } satisfies CliSession];
     });
   },

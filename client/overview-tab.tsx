@@ -38,12 +38,15 @@ export function OverviewTab({
   onOpenCli,
 }: OverviewTabProps) {
   const summary = inventory.summary;
-  const cleanableArchivedCount = inventory.paseoAgents.filter((agent) => Boolean(agent.archivedAt) && !agent.protected).length;
+  const cleanableArchivedCount = summary.cleanableArchivedCount ?? inventory.paseoAgents.filter((agent) => Boolean(agent.archivedAt) && !agent.protected).length;
   const heroCount = includeJunkInOneClick ? summary.totalReclaimableCount : cleanableArchivedCount;
   const heroBytes = includeJunkInOneClick ? summary.totalReclaimableBytes : summary.cleanableArchivedBytes;
   const orphanTargets = inventory.cliSessions
     .filter((session) => session.category === "paseo_orphan" && !session.protected)
     .map((session) => ({ provider: session.provider, sessionId: session.id }));
+  const missingCliAgentIds = inventory.paseoAgents
+    .filter((agent) => agent.cliSessionMissing && !agent.protected)
+    .map((agent) => agent.id);
   const providerBytes = inventory.providers.reduce((sum, provider) => sum + provider.totalBytes, 0);
 
   return (
@@ -58,7 +61,7 @@ export function OverviewTab({
               {formatBytes(heroBytes)}
             </Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 6 }}>
-              已归档 {summary.archivedPaseoCount} 条 · 无用残留 {summary.cliJunkCount} 条 · 已锁定 {summary.activePaseoCount} 条
+              已归档 {summary.archivedPaseoCount} 条 · 可清理归档 {cleanableArchivedCount} 条 · 无用残留 {summary.cliJunkCount} 条 · 未归档已锁定 {summary.activePaseoCount} 条
             </Text>
           </View>
           {heroCount > 0 ? (
@@ -129,6 +132,22 @@ export function OverviewTab({
                 actionLabel="清理"
                 disabled={orphanTargets.length === 0}
                 onPress={() => onCleanupRequest({ preset: "custom", includeNativeSubagents: false, cascadeDeleteCli: true, cliTargets: orphanTargets })}
+                compact={layout.compact}
+              />
+            </>
+          ) : null}
+          {missingCliAgentIds.length > 0 ? (
+            <>
+              <HairlineDivider theme={theme} />
+              <CleanupRow
+                theme={theme}
+                title="Paseo 悬空记录"
+                subtitle="底层 CLI 已不存在，只清理 Paseo 数据库记录"
+                count={missingCliAgentIds.length}
+                bytes={0}
+                actionLabel="清理"
+                disabled={false}
+                onPress={() => onCleanupRequest({ preset: "custom", includeNativeSubagents: false, cascadeDeleteCli: false, paseoAgentIds: missingCliAgentIds })}
                 compact={layout.compact}
               />
             </>

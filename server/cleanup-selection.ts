@@ -321,7 +321,38 @@ export function makeSelection(
     );
   }
 
-  if (request.preset === "archived_paseo") {
+  if (request.preset === "all_cli_sessions") {
+    for (const session of snapshot.cliSessions) {
+      addCli(selected, session, snapshot, protection);
+    }
+  } else if (request.preset === "archived_cli_sessions") {
+    for (const session of snapshot.cliSessions) {
+      if (session.archived || session.providerState === "archived") {
+        addCli(selected, session, snapshot, protection);
+      }
+    }
+  } else if (request.preset === "provider_orphans") {
+    for (const session of snapshot.cliSessions) {
+      if (
+        session.category === "orphan_files" ||
+        session.category === "paseo_orphan" ||
+        session.providerState === "disk_only" ||
+        session.providerState === "missing"
+      ) {
+        addCli(selected, session, snapshot, protection);
+      }
+    }
+  } else if (request.preset === "missing_payloads") {
+    for (const session of snapshot.cliSessions) {
+      if (
+        session.storageState?.payloadPresent === false ||
+        session.integrity?.issues.includes("payload_missing") ||
+        session.providerState === "missing"
+      ) {
+        addCli(selected, session, snapshot, protection);
+      }
+    }
+  } else if (request.preset === "archived_paseo") {
     const selectedAgents = archivedAgents.filter((agent) =>
       addPaseo(selected, agent, snapshot, protection, request.cascadeDeleteCli, indexes),
     );
@@ -500,7 +531,7 @@ export function summaryText(
   protectedCount: number,
 ): string {
   return (
-    `将彻底删除 ${paseoCount} 条 Paseo 归档会话和 ` +
+    `将彻底删除 ${paseoCount} 条 Paseo 记录和 ` +
     `${cliCount} 条底层 CLI 会话，预计释放 ${formatBytes(bytes)} ` +
     `（已自动保护 ${protectedCount} 条会话）`
   );

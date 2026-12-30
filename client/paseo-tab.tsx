@@ -20,6 +20,7 @@ import {
   SectionEyebrow,
   SurfacePanel,
   TABULAR_NUMS,
+  ToneBadge,
   formatBytes,
   protectionReasonSummary,
   styles,
@@ -57,9 +58,11 @@ export function PaseoTab({
   const toast = useToast();
   const agents = useMemo(
     () => inventory.paseoAgents.filter((agent) => {
-      const matchesFilter = filter === "all" || (filter === "active"
-        ? agent.protected && !agent.archivedAt
-        : Boolean(agent.archivedAt));
+      const matchesFilter = filter === "all" || (
+        filter === "active"
+          ? !agent.archivedAt
+          : Boolean(agent.archivedAt)
+      );
       const haystack = `${agent.title ?? ""} ${agent.projectName ?? ""} ${agent.branch ?? ""}`.toLowerCase();
       return matchesFilter && haystack.includes(search.toLowerCase());
     }),
@@ -69,9 +72,9 @@ export function PaseoTab({
     mutationFn: ({ agent, actionName }: { agent: PaseoAgent; actionName: "stop" | "archive" | "delete" }) =>
       action({ agentId: agent.id, action: actionName, cascadeDeleteCli: defaultCascadeDeleteCli }),
     onSuccess: (result) => {
+      void queryClient.invalidateQueries({ queryKey: ["session-manager", "inventory", hostId] });
       if (result.ok) {
         toast.show(result.message, { variant: "success" });
-        void queryClient.invalidateQueries({ queryKey: ["session-manager", "inventory", hostId] });
       } else toast.error(result.error ?? result.message);
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : "操作失败，请重试"),
@@ -83,6 +86,7 @@ export function PaseoTab({
   useEffect(() => { setPage(1); }, [filter, search, grouped]);
 
   const selectedAgents = agents.filter((agent) => selected.includes(agent.id) && canSelectProtectedItem(agent.protected));
+  const missingCliAgents = inventory.paseoAgents.filter((agent) => agent.cliSessionMissing && !agent.protected);
   const flatVisible = agents.slice(0, page * 60);
   const remaining = Math.max(0, agents.length - flatVisible.length);
   const handleSelect = useCallback((agentId: string) => {
@@ -133,7 +137,7 @@ export function PaseoTab({
         <View style={[styles.row, { flexWrap: "wrap" }]}>
           <FilterChip theme={theme} label="全部" active={filter === "all"} onPress={() => setFilter("all")} />
           <FilterChip theme={theme} label={`已归档 (${inventory.summary.archivedPaseoCount})`} active={filter === "archived"} onPress={() => setFilter("archived")} />
-          <FilterChip theme={theme} label={`正在使用 (${inventory.summary.activePaseoCount})`} active={filter === "active"} onPress={() => setFilter("active")} />
+          <FilterChip theme={theme} label={`未归档 (${inventory.summary.activePaseoCount})`} active={filter === "active"} onPress={() => setFilter("active")} />
         </View>
         <View style={[styles.row, { flexShrink: 0 }]}>
           <FilterChip theme={theme} label="主控树" active={grouped} onPress={() => setGrouped(true)} />
@@ -141,6 +145,17 @@ export function PaseoTab({
         </View>
       </View>
       {searchField}
+      {missingCliAgents.length > 0 ? (
+        <SurfacePanel theme={theme} padding={12} backgroundColor={withAlpha(theme.colors.statusWarning, 0.08)}>
+          <View style={styles.rowBetween}>
+            <View style={styles.flex}>
+              <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600" }}>有 {missingCliAgents.length} 条 Paseo 会话缺少底层 CLI 记录</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12, marginTop: 3 }}>这些是历史残留，可以安全删除 Paseo 记录</Text>
+            </View>
+            <ActionButton theme={theme} label="清理残留" variant="tinted" tone="danger" size="sm" onPress={() => onCleanup({ ...presetRequest("custom", false), paseoAgentIds: missingCliAgents.map((agent) => agent.id) })} />
+          </View>
+        </SurfacePanel>
+      ) : null}
       {selectedAgents.length > 0 ? (
         <SurfacePanel theme={theme} padding={10} backgroundColor={withAlpha(theme.colors.accent, 0.08)}>
           <View style={styles.rowBetween}>
@@ -196,7 +211,7 @@ const AgentRow = memo(function AgentRow({ theme, agent, selected, protectedItem,
   onDelete(agentId: string): void;
   actionPending: boolean;
 }) {
-  const active = agent.protected && !agent.archivedAt;
+  const active = !agent.archivedAt;
   return (
     <View style={{ gap: 8, padding: 12 }}>
       <View style={[styles.rowBetween, { alignItems: "flex-start" }]}>
@@ -214,6 +229,7 @@ const AgentRow = memo(function AgentRow({ theme, agent, selected, protectedItem,
         </View>
       </View>
       <View style={[styles.row, { flexWrap: "wrap", marginLeft: 24 }]}>
+        {agent.cliSessionMissing ? <ToneBadge theme={theme} tone="warning">底层 CLI 已不存在</ToneBadge> : null}
         {onOpen ? <ActionButton theme={theme} label="打开" icon="ExternalLink" variant="ghost" size="sm" onPress={() => onOpen(agent.id)} /> : null}
         {active ? <><ActionButton theme={theme} label="停止" variant="ghost" size="sm" disabled={actionPending} onPress={() => onAction(agent, "stop")} /><ActionButton theme={theme} label="归档" variant="ghost" size="sm" disabled={actionPending} onPress={() => onAction(agent, "archive")} /></> : protectedItem ? null : <ActionButton theme={theme} label="彻底删除" variant="tinted" tone="danger" size="sm" disabled={actionPending} onPress={() => onDelete(agent.id)} />}
       </View>

@@ -25,7 +25,7 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
   const queryClient = useQueryClient();
   const toast = useToast();
   const settings = useSettings(sessionManagerSettings);
-  const [tab, setTab] = useState<"overview" | "paseo" | "cli">("overview");
+  const [tab, setTab] = useState<"overview" | "paseo" | "cli">("cli");
   const [cliProvider, setCliProvider] = useState<CliProviderId | undefined>();
   const [cliKind, setCliKind] = useState<CliKindFilter>("all");
   const [cliNavToken, setCliNavToken] = useState(0);
@@ -34,8 +34,8 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
   const inventoryQuery = useQuery({
     queryKey: ["session-manager", "inventory", host.id],
     queryFn: () => scan({ forceRefresh: false }),
-    staleTime: 60_000,
-    refetchInterval: false,
+    staleTime: 5_000,
+    refetchInterval: 30_000,
   });
   const refresh = () => {
     if (inventoryQuery.isFetching) return;
@@ -59,6 +59,17 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
       </View>
     );
   }
+  const activeCliCount = inventory.cliSessions.filter((session) => {
+    const metadata = session.metadata ?? {};
+    return session.providerState === "active"
+      || session.category === "paseo_active"
+      || metadata.status === "CASCADE_RUN_STATUS_RUNNING"
+      || metadata.not_fully_idle === true
+      || metadata.not_fully_idle === 1
+      || metadata.not_fully_idle === "1"
+      || metadata.activeTurn === true
+      || metadata.busy === true;
+  }).length;
   const values = settings.status === "ready" ? settings.values : { cascadeDeleteCli: true, showSidebarBadge: true, includeJunkInOneClick: true };
   const openCli = (provider?: CliProviderId, kind?: CliKindFilter) => {
     setCliProvider(provider);
@@ -75,7 +86,7 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
               <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.["2xl"] ?? 22, fontWeight: "700", letterSpacing: -0.4 }}>会话清理</Text>
               <View style={[styles.row, { flexWrap: "wrap", marginTop: 6 }]}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{formatRelativeTimeZh(inventory.generatedAt)}</Text>
-                <ToneBadge theme={theme} tone="success" icon="Lock">运行中已锁定 · {inventory.summary.activePaseoCount} 条</ToneBadge>
+                <ToneBadge theme={theme} tone="success" icon="Lock">活跃 CLI 已保护 · {activeCliCount} 条</ToneBadge>
               </View>
             </View>
             <ActionButton theme={theme} label={inventoryQuery.isFetching ? "刷新中…" : "刷新"} icon="RefreshCw" variant="ghost" disabled={inventoryQuery.isFetching} onPress={refresh} />
@@ -95,9 +106,9 @@ export function SessionManagerScreen({ theme, layout, host, navigation }: Plugin
                 setTab(nextTab);
               }}
               items={[
+                { id: "cli", label: "全部 CLI 会话", count: inventory.cliSessions.length },
                 { id: "overview", label: "概览" },
-                { id: "paseo", label: "Paseo 会话", count: inventory.paseoAgents.length },
-                { id: "cli", label: "底层 CLI", count: inventory.cliSessions.length },
+                { id: "paseo", label: "Paseo 关联", count: inventory.paseoAgents.length },
               ]}
             />
           </View>

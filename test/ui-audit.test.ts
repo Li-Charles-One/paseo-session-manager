@@ -47,7 +47,7 @@ test("manifest and overview avoid install commands", () => {
     fs.readFileSync(path.join(root, "paseo-plugin.json"), "utf8"),
   ) as Record<string, unknown>;
   assert.equal(manifest.id, "paseo-session-manager");
-  assert.equal(manifest.name, "会话清理与管理");
+  assert.equal(manifest.name, "全量 CLI 会话管理");
   assert.equal(
     (manifest.requirements as Record<string, string>).paseo,
     ">=0.22.4",
@@ -134,6 +134,8 @@ test("client cleanup logic maps settings and protects selection state", () => {
   const paseoSource = fs.readFileSync(path.join(clientRoot, "paseo-tab.tsx"), "utf8");
   assert.match(paseoSource, /cascadeDeleteCli:\s*defaultCascadeDeleteCli/);
   assert.match(paseoSource, /presetRequest\("paseo_tree",\s*defaultCascadeDeleteCli\)/);
+  assert.match(paseoSource, /filter === "active"\s*\? !agent\.archivedAt/);
+  assert.match(paseoSource, /const active = !agent\.archivedAt/);
   assert.equal(paseoSource.includes("显示更多（剩余"), true);
   assert.equal(paseoSource.includes("name=\"Lock\""), true);
   const cliSource = fs.readFileSync(path.join(clientRoot, "cli-tab.tsx"), "utf8");
@@ -143,6 +145,26 @@ test("client cleanup logic maps settings and protects selection state", () => {
   assert.equal(cliSource.includes("显示更多（剩余"), true);
   assert.equal(cliSource.includes("☐"), false);
   assert.equal(cliSource.includes("☑"), false);
+  assert.match(cliSource, /selectedPaseoAgentIds/);
+  assert.match(cliSource, /paseoAgentIds: selectedPaseoAgentIds/);
+  assert.match(cliSource, /session\.category !== "paseo_active"/);
+  assert.match(cliSource, /全选未锁定/);
+  assert.match(cliSource, /allSelectableSelected/);
+  assert.equal(cliSource.includes('placeholder="搜索标题、项目、目录或 ID"'), true);
+  assert.equal(cliSource.includes("function sessionStatus"), true);
+  assert.equal(cliSource.includes("const [detailsOpen, setDetailsOpen]"), true);
+  assert.equal(cliSource.includes("运行中 · 已锁定"), true);
+  assert.equal(cliSource.includes("已关联 Paseo"), false);
+  assert.equal(cliSource.includes("未关联 Paseo"), false);
+  assert.equal(cliSource.includes("按项目或工作目录筛选"), false);
+  assert.equal(cliSource.includes("树关系全部"), false);
+  assert.equal(cliSource.includes("全部状态"), false);
+  const screenSource = fs.readFileSync(path.join(clientRoot, "session-screen.tsx"), "utf8");
+  assert.equal(screenSource.includes('useState<"overview" | "paseo" | "cli">("cli")'), true);
+  assert.equal(screenSource.includes("全部 CLI 会话"), true);
+  assert.equal(screenSource.includes("Paseo 关联"), true);
+  assert.match(paseoSource, /onSuccess: \(result\) => \{\s*void queryClient\.invalidateQueries/);
+  assert.match(cliSource, /onSuccess: \(result\) => \{\s*void queryClient\.invalidateQueries/);
   const designSource = fs.readFileSync(path.join(clientRoot, "design.tsx"), "utf8");
   assert.equal(designSource.includes("MetricCard"), false);
   assert.equal(designSource.includes("SectionCard"), false);
@@ -184,6 +206,10 @@ test("cleanup preview keeps cascade state request-bound and exposes CLI details"
   assert.match(cleanupSource, /联动删除底层文件/);
   assert.match(cleanupSource, /targetItems\.slice\(0, 30\)/);
   assert.match(cleanupSource, /!isCliOnly[\s\S]*联动删除底层文件/);
+  assert.match(cleanupSource, /清理部分完成/);
+  assert.match(cleanupSource, /重试失败项/);
+  assert.match(cleanupSource, /failedCliTargets/);
+  assert.match(cleanupSource, /cascadeDeleteCli,\s*includeNativeSubagents/);
 });
 
 test("index client registers and releases every contribution", () => {

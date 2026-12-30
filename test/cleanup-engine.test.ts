@@ -794,7 +794,15 @@ test("Paseo 和 CLI 单条动作的正常与保护分支", async () => {
   const archived = paseoAgent("agent", { cliSessionId: undefined });
   const session = cliSession("agy-agent", { paseoAgentId: undefined });
   const calls: string[] = [];
-  const deps = depsFor(snapshot([archived], [session]), calls);
+  const current = snapshot([archived], [session]);
+  let deleteScans = 0;
+  const deps = {
+    ...depsFor(current, calls),
+    scan: async () => {
+      deleteScans += 1;
+      return current;
+    },
+  };
   const archive = await runPaseoSessionAction(
     { agentId: "agent", action: "archive", cascadeDeleteCli: true },
     {
@@ -808,12 +816,14 @@ test("Paseo 和 CLI 单条动作的正常与保护分支", async () => {
   );
   assert.equal(archive.ok, true);
   assert.equal(calls.length, 0);
+  deleteScans = 0;
   const deleted = await runCliSessionAction(
     { provider: "antigravity", sessionId: "agy-agent", action: "delete" },
     deps,
   );
   assert.equal(deleted.ok, true);
   assert.ok(calls.some((call) => call.startsWith("agy conversations clean")));
+  assert.equal(deleteScans, 2);
   const protectedResult = await runCliSessionAction(
     { provider: "antigravity", sessionId: "agy-agent", action: "delete" },
     {
@@ -827,6 +837,32 @@ test("Paseo 和 CLI 单条动作的正常与保护分支", async () => {
     },
   );
   assert.equal(protectedResult.ok, false);
+});
+
+test("Paseo 删除成功但关联 CLI 被跳过时返回部分完成", async () => {
+  const agent = paseoAgent("partial-delete", { cliSessionId: "agy-shared-delete" });
+  const otherAgent = paseoAgent("other-reference", { cliSessionId: "agy-shared-delete" });
+  const session = cliSession("agy-shared-delete", {
+    paseoAgentId: agent.id,
+  });
+  const current = snapshot([agent, otherAgent], [session]);
+  const calls: string[] = [];
+  let scans = 0;
+  const result = await runPaseoSessionAction(
+    { agentId: agent.id, action: "delete", cascadeDeleteCli: true },
+    {
+      ...depsFor(current, calls),
+      scan: async () => {
+        scans += 1;
+        return current;
+      },
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.message, /部分底层 CLI/);
+  assert.ok(calls.some((call) => call.includes("delete partial-delete")));
+  assert.equal(calls.some((call) => call.startsWith("agy conversations clean")), false);
+  assert.equal(scans, 1);
 });
 
 test("Paseo 单条动作只接受精确 ID 并保护当前调用会话", async () => {
@@ -1307,6 +1343,35 @@ test("Claude 缺失目录和空目标都进入 failedIds", async () => {
   assert.equal(empty?.failedIds?.length, 1);
 });
 
+test("统一操作路由尊重适配器显式能力声明", async () => {
+  const session = cliSession("capability-locked", {
+    paseoAgentId: undefined,
+    category: "standalone_cli",
+  });
+  const current = snapshot([], [session]);
+  let called = false;
+  const result = await runCliSessionAction(
+    { provider: "antigravity", sessionId: session.id, action: "delete" },
+    {
+      scan: async () => current,
+      adapters: new Map([
+        ["antigravity", {
+          ...antigravityAdapter,
+          capabilities: { delete: false },
+          deleteSessions: async () => {
+            called = true;
+            return { succeededIds: [session.id] };
+          },
+        }],
+      ]),
+      callerEnv: {},
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /不支持/);
+  assert.equal(called, false);
+});
+
 test("Claude projects 目录软链、扫描缓存失效和一键设置都保持安全边界", async () => {
   const symlinkTargets = [".", "external"];
   for (const target of symlinkTargets) {
@@ -1687,4 +1752,97 @@ test("Codex 删除退出码 1 后仅当主库与磁盘均确认已消失才按�
   });
   assert.deepEqual(staleCacheResult?.succeededIds, [goneId]);
   assert.deepEqual(staleCacheResult?.failedIds ?? [], []);
+});
+
+test("provider-first 清理会写入不阻断操作的审计记录", async () => {
+  const paths = fixturePaths();
+  const current = snapshot([], [
+    cliSession("audit-session", {
+      provider: "antigravity",
+      category: "standalone_cli",
+      paseoAgentId: undefined,
+      bytes: 7,
+    }),
+  ]);
+  const result = await executeCleanup(
+    {
+      preset: "custom",
+      cascadeDeleteCli: false,
+      includeNativeSubagents: false,
+      cliTargets: [{ provider: "antigravity", sessionId: "audit-session" }],
+      confirm: true,
+    },
+    {
+      ...depsFor(current, []),
+      paths,
+      adapters: new Map([
+        [
+          "antigravity",
+          {
+            ...antigravityAdapter,
+            deleteSessions: async (ids: string[]) => ({ succeededIds: ids }),
+          },
+        ],
+      ]),
+    },
+  );
+  assert.equal(result.cliDeletedCount, 1);
+  const auditPath = path.join(paths.paseoHome, "session-manager-audit.jsonl");
+  const lines = fs.readFileSync(auditPath, "utf8").trim().split("\n");
+  assert.equal(lines.length, 1);
+  const event = JSON.parse(lines[0]) as Record<string, unknown>;
+  assert.equal(event.operation, "cleanup");
+  assert.equal(event.succeeded, 1);
+  assert.deepEqual(event.requestedCliTargets, [
+    { provider: "antigravity", sessionId: "audit-session" },
+  ]);
+});
+
+test("provider-first 清理 preset 独立选择归档、孤儿和缺失 payload", async () => {
+  const current = snapshot([], [
+    cliSession("archived-cli", {
+      provider: "codex",
+      category: "standalone_cli",
+      archived: true,
+      providerState: "archived",
+    }),
+    cliSession("orphan-cli", {
+      provider: "antigravity",
+      category: "orphan_files",
+      providerState: "disk_only",
+      metadata: { diskOnly: true },
+    }),
+    cliSession("missing-payload", {
+      provider: "opencode",
+      category: "ghost_record",
+      providerState: "missing",
+      storageState: { indexPresent: true, payloadPresent: false, diskOnly: false, backupCount: 0 },
+      integrity: { indexPayloadMatch: false, issues: ["payload_missing"] },
+    }),
+    cliSession("idle-cli", {
+      provider: "claude",
+      category: "standalone_cli",
+      archived: false,
+      providerState: "idle",
+    }),
+  ]);
+  const deps = depsFor(current, []);
+  const archived = await previewCleanup({
+    preset: "archived_cli_sessions",
+    cascadeDeleteCli: false,
+    includeNativeSubagents: false,
+  }, deps);
+  assert.deepEqual(archived.cliTargets.map((item) => item.id), ["archived-cli"]);
+  const orphans = await previewCleanup({
+    preset: "provider_orphans",
+    cascadeDeleteCli: false,
+    includeNativeSubagents: false,
+  }, deps);
+  assert.deepEqual(orphans.cliTargets.map((item) => item.id).sort(), ["missing-payload", "orphan-cli"]);
+  const missing = await previewCleanup({
+    preset: "missing_payloads",
+    cascadeDeleteCli: false,
+    includeNativeSubagents: false,
+  }, deps);
+  assert.deepEqual(missing.cliTargets.map((item) => item.id), ["missing-payload"]);
 });

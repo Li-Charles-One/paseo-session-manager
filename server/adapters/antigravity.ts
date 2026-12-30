@@ -558,6 +558,7 @@ export const antigravityAdapter: CliSessionAdapter = {
   label: "Antigravity",
   deleteSessions: deleteAntigravitySessions,
   compactSessions: compactAntigravitySessions,
+  capabilities: { delete: true, compact: true },
   async scan(ctx) {
     const home = ctx.paths.antigravityHome;
     const dbFile = path.join(home, "conversation_summaries.db");
@@ -586,6 +587,7 @@ export const antigravityAdapter: CliSessionAdapter = {
                 "not_fully_idle",
                 "source",
                 "workspace_uris",
+                "project_id",
                 "agent_name",
               ],
             ) : [],
@@ -676,6 +678,11 @@ export const antigravityAdapter: CliSessionAdapter = {
               not_fully_idle: notFullyIdle ? 1 : 0,
             }
           : undefined;
+      const projectId = stringValue(row.project_id);
+      const sessionMetadata = {
+        ...(metadata ?? {}),
+        ...(projectId ? { projectId } : {}),
+      };
 
       return {
         id,
@@ -692,7 +699,7 @@ export const antigravityAdapter: CliSessionAdapter = {
         installed: Boolean(dbExists),
         protected: false,
         protectionReasons: [],
-        metadata,
+        metadata: Object.keys(sessionMetadata).length > 0 ? sessionMetadata : undefined,
       } as CliSession;
     }).then((mapped) => mapped.filter((session): session is CliSession => Boolean(session)));
     return [...sessions, ...(dbExists && indexReadable ? await orphanDiskRows(home, directoryIndex, indexedIds) : [])];

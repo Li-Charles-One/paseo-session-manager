@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { z } from "zod";
 import {
   CleanupPreviewSchema,
@@ -47,6 +49,64 @@ import {
 
 export type CleanupPreview = z.output<typeof CleanupPreviewSchema>;
 export type CleanupResult = z.output<typeof CleanupResultSchema>;
+
+type SessionManagerAuditEvent = {
+  at: string;
+  operation: "cleanup" | "paseo_action" | "cli_action";
+  preset?: CleanupRequest["preset"];
+  action?: string;
+  provider?: CliProviderId;
+  sessionId?: string;
+  agentId?: string;
+  requestedPaseoAgentIds?: string[];
+  requestedCliTargets?: Array<{ provider: CliProviderId; sessionId: string }>;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  reclaimedBytes: number;
+  warnings: string[];
+};
+
+async function appendAuditEvent(
+  deps: CleanupEngineDeps,
+  event: SessionManagerAuditEvent,
+): Promise<void> {
+  // Injected scanners are used by unit fixtures. They must not write to the user's home.
+  const auditHome = deps.paths?.paseoHome ?? (
+    deps.scan || deps.scanSessions ? undefined : defaultScanPaths().paseoHome
+  );
+  if (!auditHome) {
+    return;
+  }
+  try {
+    await fs.promises.mkdir(auditHome, { recursive: true });
+    await fs.promises.appendFile(
+      path.join(auditHome, "session-manager-audit.jsonl"),
+      `${JSON.stringify(event)}\n`,
+      { encoding: "utf8" },
+    );
+  } catch {
+    // Audit persistence must never turn a completed provider operation into a failure.
+  }
+}
+
+function cleanupAuditEvent(
+  request: CleanupRequest,
+  result: CleanupResult,
+): SessionManagerAuditEvent {
+  return {
+    at: result.executedAt,
+    operation: "cleanup",
+    preset: request.preset,
+    requestedPaseoAgentIds: request.paseoAgentIds,
+    requestedCliTargets: request.cliTargets,
+    succeeded: result.succeeded.length,
+    failed: result.failed.length,
+    skipped: result.skipped.length,
+    reclaimedBytes: result.reclaimedBytes,
+    warnings: result.warnings,
+  };
+}
 
 export interface PaseoActionApi {
   agents?: {
@@ -212,6 +272,20 @@ function linkedToFailedPaseo(
   return failedCliKeys.has(cliKey(session));
 }
 
+function adapterSupportsAction(
+  adapter: CliSessionAdapter,
+  action: "delete" | "archive" | "unarchive" | "compact",
+): boolean {
+  const declared = adapter.capabilities?.[action];
+  if (declared !== undefined) {
+    return declared;
+  }
+  if (action === "delete") return Boolean(adapter.deleteSessions);
+  if (action === "archive") return Boolean(adapter.archiveSession);
+  if (action === "unarchive") return Boolean(adapter.unarchiveSession);
+  return Boolean(adapter.compactSessions);
+}
+
 function failedCliKeysForPaseo(
   snapshots: SessionInventorySnapshot[],
   failedPaseoIds: Set<string>,
@@ -300,11 +374,12 @@ function hasUnresolvedPaseoReference(
 async function executeCleanupUnlocked(
   request: CleanupRequest & { confirm?: boolean },
   deps: CleanupEngineDeps = {},
+  initialSnapshot?: SessionInventorySnapshot,
 ): Promise<CleanupResult> {
   if (request.confirm !== true) {
     throw new Error("必须明确确认后才会执行永久清理");
   }
-  const snapshot = await readSnapshot(deps, true);
+  const snapshot = initialSnapshot ?? await readSnapshot(deps, true);
   const { selected, warnings } = makeSelection(request, snapshot, deps);
   const protection = createProtectionEvaluator(snapshot, {
     callerEnv: deps.callerEnv,
@@ -517,7 +592,9 @@ export function executeCleanup(
 ): Promise<CleanupResult> {
   return withCleanupWriteLock(async () => {
     try {
-      return await executeCleanupUnlocked(request, deps);
+      const result = await executeCleanupUnlocked(request, deps);
+      await appendAuditEvent(deps, cleanupAuditEvent(request, result));
+      return result;
     } finally {
       clearCache(deps);
     }
@@ -578,14 +655,42 @@ async function runPaseoSessionActionUnlocked(
           confirm: true,
         },
         deps,
+        snapshot,
       );
       const skippedRequested = result.skipped.some(
         (item) => item.kind === "paseo_agent" && item.id === id,
       );
-      if (result.failed.length > 0 || skippedRequested) {
+      const paseoDeleted = result.succeeded.some(
+        (item) => item.kind === "paseo_agent" && item.id === id,
+      );
+      if (skippedRequested) {
         return {
           ok: false,
           message: "Paseo 会话删除未完成，受保护或失败项目均已保留",
+          deletedCliCount: result.cliDeletedCount,
+          reclaimedBytes: result.reclaimedBytes,
+          error: result.failed.map((item) => item.error).join("；"),
+        };
+      }
+      const skippedCli = result.skipped.some((item) => item.kind === "cli_session");
+      if (skippedCli && paseoDeleted) {
+        return {
+          ok: false,
+          message: "Paseo 会话已删除，但部分底层 CLI 受保护或被跳过，请到 CLI 页面检查",
+          deletedCliCount: result.cliDeletedCount,
+          reclaimedBytes: result.reclaimedBytes,
+          error: result.skipped
+            .filter((item) => item.kind === "cli_session")
+            .map((item) => item.reason)
+            .join("；"),
+        };
+      }
+      if (result.failed.length > 0) {
+        return {
+          ok: false,
+          message: paseoDeleted
+            ? "Paseo 会话已删除，但部分底层 CLI 删除失败，请到 CLI 页面重试"
+            : "Paseo 会话删除失败，底层 CLI 会话已保留",
           deletedCliCount: result.cliDeletedCount,
           reclaimedBytes: result.reclaimedBytes,
           error: result.failed.map((item) => item.error).join("；"),
@@ -664,7 +769,19 @@ export function runPaseoSessionAction(
 }> {
   return withCleanupWriteLock(async () => {
     try {
-      return await runPaseoSessionActionUnlocked(input, deps);
+      const result = await runPaseoSessionActionUnlocked(input, deps);
+      await appendAuditEvent(deps, {
+        at: new Date().toISOString(),
+        operation: "paseo_action",
+        action: input.action,
+        agentId: input.agentId,
+        succeeded: result.ok ? 1 : 0,
+        failed: result.ok ? 0 : 1,
+        skipped: 0,
+        reclaimedBytes: result.reclaimedBytes,
+        warnings: result.error ? [result.error] : [],
+      });
+      return result;
     } finally {
       clearCache(deps);
     }
@@ -717,6 +834,14 @@ async function runCliSessionActionUnlocked(
     }
 
     if (input.action === "delete") {
+      if (!adapterSupportsAction(adapter, input.action)) {
+        return {
+          ok: false,
+          message: `${adapter.label} 不支持删除会话`,
+          reclaimedBytes: 0,
+          error: "此 CLI 不支持该操作",
+        };
+      }
       const result = await executeCleanupUnlocked(
         {
           preset: "custom",
@@ -726,6 +851,7 @@ async function runCliSessionActionUnlocked(
           confirm: true,
         },
         deps,
+        snapshot,
       );
       const deletedTargetConfirmed =
         result.cliDeletedCount > 0 &&
@@ -779,10 +905,10 @@ async function runCliSessionActionUnlocked(
           error: protection.reasonText,
         };
       }
-      if (input.provider !== "codex") {
+      if (!adapterSupportsAction(adapter, input.action)) {
         return {
           ok: false,
-          message: "只有 Codex 支持归档和取消归档",
+          message: `${adapter.label} 不支持${input.action === "archive" ? "归档" : "取消归档"}`,
           reclaimedBytes: 0,
           error: "此 CLI 不支持该操作",
         };
@@ -792,15 +918,15 @@ async function runCliSessionActionUnlocked(
           ? adapter.archiveSession
           : adapter.unarchiveSession;
       if (!operation) {
-        return { ok: false, message: "Codex 适配器缺少归档操作", reclaimedBytes: 0 };
+        return { ok: false, message: `${adapter.label} 适配器缺少${input.action === "archive" ? "归档" : "取消归档"}操作`, reclaimedBytes: 0 };
       }
       await operation(input.sessionId, runtimeFromDeps(deps));
       return {
         ok: true,
         message:
           input.action === "archive"
-            ? "Codex 会话已归档"
-            : "Codex 会话已取消归档",
+            ? `${adapter.label} 会话已归档`
+            : `${adapter.label} 会话已取消归档`,
         reclaimedBytes: 0,
       };
     }
@@ -813,10 +939,10 @@ async function runCliSessionActionUnlocked(
         error: "磁盘孤儿不支持压缩",
       };
     }
-    if (input.provider !== "antigravity") {
+    if (!adapterSupportsAction(adapter, input.action)) {
       return {
         ok: false,
-        message: "只有 Antigravity 会话支持压缩",
+        message: `${adapter.label} 不支持压缩会话`,
         reclaimedBytes: 0,
         error: "当前会话不满足压缩条件",
       };
@@ -830,7 +956,7 @@ async function runCliSessionActionUnlocked(
       };
     }
     if (!adapter.compactSessions) {
-      return { ok: false, message: "Antigravity 适配器缺少压缩操作", reclaimedBytes: 0 };
+      return { ok: false, message: `${adapter.label} 适配器缺少压缩操作`, reclaimedBytes: 0 };
     }
     const operation = await adapter.compactSessions(
       [session.id],
@@ -872,7 +998,20 @@ export function runCliSessionAction(
 }> {
   return withCleanupWriteLock(async () => {
     try {
-      return await runCliSessionActionUnlocked(input, deps);
+      const result = await runCliSessionActionUnlocked(input, deps);
+      await appendAuditEvent(deps, {
+        at: new Date().toISOString(),
+        operation: "cli_action",
+        action: input.action,
+        provider: input.provider,
+        sessionId: input.sessionId,
+        succeeded: result.ok ? 1 : 0,
+        failed: result.ok ? 0 : 1,
+        skipped: 0,
+        reclaimedBytes: result.reclaimedBytes,
+        warnings: result.error ? [result.error] : [],
+      });
+      return result;
     } finally {
       clearCache(deps);
     }

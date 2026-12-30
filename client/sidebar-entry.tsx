@@ -19,8 +19,8 @@ export function SessionSidebarEntry({
   const inventory = useQuery({
     queryKey: ["session-manager", "inventory", host.id],
     queryFn: () => scan({ forceRefresh: false }),
-    staleTime: 60_000,
-    refetchInterval: false,
+    staleTime: 5_000,
+    refetchInterval: 30_000,
   });
   const showBadge =
     settings.status === "ready" ? settings.values.showSidebarBadge : true;
@@ -30,7 +30,7 @@ export function SessionSidebarEntry({
       <ToneBadge theme={theme} tone="warning">
         {summary.totalReclaimableCount > 99
           ? formatBytes(summary.totalReclaimableBytes)
-          : `${summary.totalReclaimableCount} · ${formatBytes(summary.totalReclaimableBytes)}`}
+          : `${summary.totalReclaimableCount} 项 · ${formatBytes(summary.totalReclaimableBytes)}`}
       </ToneBadge>
     ) : undefined;
   return (
