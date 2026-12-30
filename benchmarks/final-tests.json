@@ -1,0 +1,7 @@
+[
+  {"name":"TypeScript typecheck","status":"passed","message":"npm run typecheck"},
+  {"name":"Regression and stress suite","status":"passed","message":"npm test, 96 passed, 0 failed"},
+  {"name":"Native client audit","status":"passed","message":"npm run audit:client"},
+  {"name":"Paseo plugin reload","status":"passed","message":"paseo plugin reload paseo-session-manager"},
+  {"name":"600 Paseo / 900 CLI pressure case","status":"passed","message":"Scanner handles 600 Paseo files and 900 CLI rows"}
+]

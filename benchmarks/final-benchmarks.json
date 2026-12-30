@@ -1,0 +1,8 @@
+[
+  {"name":"Concurrent force-refresh underlying scans","before":2,"after":1,"unit":"calls per two simultaneous requests","better":"lower","context":"same key, same generation, synthetic isolated fixture"},
+  {"name":"Plugin reload average","before":903.8,"after":883.1,"unit":"ms","better":"lower","context":"baseline historical sample versus three round-1 reload runs"},
+  {"name":"Plugin-process RSS total","before":722192,"after":722160,"unit":"KB","better":"lower","context":"five /plugin-process.js processes, one final sample"},
+  {"name":"600-file Paseo pressure test","before":431.5,"after":416.3,"unit":"ms test duration","better":"lower","context":"single same-command run, 600 Paseo files and 900 CLI rows"},
+  {"name":"Codex mock delete, 17 targets","before":461.5,"after":464.4,"unit":"ms","better":"lower","context":"50 ms mock command, concurrency 2, no real session touched"},
+  {"name":"OpenCode mock delete, 17 targets","before":461.1,"after":460.4,"unit":"ms","better":"lower","context":"50 ms mock command, concurrency 2, no real session touched"}
+]
